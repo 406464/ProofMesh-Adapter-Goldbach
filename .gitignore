@@ -1,0 +1,7 @@
+/target/
+/rust/target/
+__pycache__/
+*.py[cod]
+.env
+.venv/
+*.kproof
