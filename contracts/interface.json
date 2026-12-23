@@ -78,6 +78,12 @@
     "PROOFMESH_GOLDBACH_DESK": [
       "src/config.rs"
     ],
+    "PROOFMESH_GOLDBACH_DESKS": [
+      "src/config.rs"
+    ],
+    "PROOFMESH_GOLDBACH_TASK_GATEWAY": [
+      "src/config.rs"
+    ],
     "PROOFMESH_MANIFEST_VERSION": [
       "src/config.rs"
     ],
@@ -128,6 +134,24 @@
     ]
   },
   "http_outbound": [
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/admin/goldbach",
+      "templated": false
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/admin/goldbach/{id}",
+      "templated": true
+    },
     {
       "declared_only": false,
       "methods": [
@@ -198,6 +222,33 @@
       ],
       "module": "src/http_client.rs",
       "path": "/api/v4/projects/{project_id}/work/{work_id}",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "POST"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "POST"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard/release",
+      "templated": true
+    },
+    {
+      "declared_only": false,
+      "methods": [
+        "GET"
+      ],
+      "module": "src/http_client.rs",
+      "path": "/problems/{slug}/api/task",
       "templated": true
     }
   ],

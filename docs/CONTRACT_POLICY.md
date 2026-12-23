@@ -8,10 +8,10 @@
 
 | 契约面 | 事实源 | 落盘产物 | 校验方式 |
 | --- | --- | --- | --- |
-| 环境变量（26 项） | `src/config.rs` 的 `env::var` / `*_env("NAME")` | `contracts/interface.json` | `python3 tools/contract_dump.py --check` |
-| 出站 HTTP（8 条路径） | `src/http_client.rs`、`src/goldbach_report.rs` 的调用点与 `*_PATH` 常量 | 同上 | 同上 |
-| CLI 子命令（12 条）与退出码 0/1/2、stdin 16 KiB 上限 | `src/main.rs` | 同上 | 同上 |
-| 状态机迁移矩阵（outbox 6 态、gateway 12 态） | `src/goldbach_outbox.rs` 的两个函数 | `contracts/states.json` | `cargo test --test contract_states` |
+| 环境变量（仅 `PROOFMESH_`/`GOLDBACH_` 前缀） | `src/config.rs` 的 `env::var` / `*_env("NAME")` | `contracts/interface.json` | `python3 tools/contract_dump.py --check` |
+| 出站 HTTP（`/api/*`、`/problems/*`） | `src/http_client.rs`、`src/goldbach_report.rs` 的调用点与 `*_PATH` 常量 | 同上 | 同上 |
+| CLI 子命令、退出码 0/1/2、stdin 16 KiB 上限 | `src/main.rs` | 同上 | 同上 |
+| 状态机迁移矩阵（outbox / gateway） | `src/goldbach_outbox.rs` 的两个函数 | `contracts/states.json` | `cargo test --test contract_states` |
 | 本地持久化结构 | `src/cutover_store.rs` | 待补（阶段 2） | — |
 | `status` 输出字段 | `src/runtime.rs` | 待补（阶段 2） | — |
 
@@ -57,3 +57,16 @@ git diff contracts/states.json
 - 不手写"接口清单"Markdown 表格来复述 `interface.json` 的内容——那正是会腐烂的部分。
 - 不把语义塞进 JSON：`contracts/*.json` 只记可观测事实（名字、动词、路径、上限、允许的迁移），
   "为什么这样设计"写在本文档与 `docs/CUTOVER_AND_ROLLBACK.md`。
+
+## 合并冲突时怎么办
+
+同一批合并里若别的 PR 改了 `src/config.rs`、`src/http_client.rs`、`src/main.rs`，合并后的
+`contracts/interface.json` 必然过期，CI 的 `interface contract drift` 步骤会红——这是闸在工作，
+不是误报。处理方式只有一条：在合并后的树上重新 `python3 tools/contract_dump.py`，审阅
+`git diff contracts/` 里新增/删除的 env、路由、子命令，再提交。
+
+实例：PR #15 合并时撞上 #12/#13 同时改 `config.rs`/`http_client.rs`，合并后 `dev` 的 CI 即红
+（新增 `PROOFMESH_GOLDBACH_DESKS`、`PROOFMESH_GOLDBACH_TASK_GATEWAY`，新增
+`/api/admin/goldbach*`、`dispatch-guard*`、`/problems/{slug}/api/task`；`/api/task` 的方法因改用
+`client.get(url)` 被抽取器漏掉）。修复同时把抽取器改成：只收本适配器前缀的 env（不再把进程
+`PATH` 当契约）、认 `client.get/post` 调用形态、跳过 `starts_with(` 里的比较串。
