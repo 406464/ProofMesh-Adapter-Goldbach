@@ -27,9 +27,12 @@ ENV_READ_RE = re.compile(
     r'(?:env::var|env::var_os|[a-z_]*_env|lookup)\s*\(\s*"([A-Z][A-Z0-9_]{3,})"'
 )
 # A route literal, concrete (`/api/task`) or templated (`/api/v4/projects/{p}`).
-ROUTE_RE = re.compile(r'"(/api/[A-Za-z0-9_/\-.]*(?:\{[a-z_]+\}[A-Za-z0-9_/\-.]*)*)"')
+ROUTE_RE = re.compile(
+    r'"(/(?:api|problems)/[A-Za-z0-9_/\-.]*(?:\{[a-z_]+\}[A-Za-z0-9_/\-.]*)*)"'
+)
 METHOD_RE = re.compile(r'Method::(GET|POST|PUT|PATCH|DELETE)')
 LITERAL_METHOD_RE = re.compile(r'"method"\s*:\s*"(GET|POST|PUT|PATCH|DELETE)"')
+BUILDER_METHOD_RE = re.compile(r'\.(get|post|put|patch|delete)\(')
 DOC_VERB_RE = re.compile(r'^\s*///.*?\b(GET|POST|PUT|PATCH|DELETE)\s+/api/')
 
 
@@ -41,11 +44,18 @@ def rel(path):
     return str(path.relative_to(ROOT)).replace("\\", "/")
 
 
+ENV_PREFIXES = ("PROOFMESH_", "GOLDBACH_")
+
+
 def collect_env():
+    """Only the adapter's own configuration; process environment like PATH is
+    not part of the contract surface."""
     out = {}
     for path in source_files():
         text = path.read_text(encoding="utf-8")
         for name in ENV_READ_RE.findall(text):
+            if not name.startswith(ENV_PREFIXES):
+                continue
             out.setdefault(name, set()).add(rel(path))
     return {k: sorted(v) for k, v in sorted(out.items())}
 
@@ -91,13 +101,17 @@ def collect_http():
                     entry["methods"].add(verb)
         for index, line in enumerate(lines):
             found = ROUTE_RE.findall(line)
-            if not found:
+            if not found or "starts_with(" in line:
                 continue
             verb = None
-            for ahead in lines[index:index + 14]:
-                match = METHOD_RE.search(ahead) or LITERAL_METHOD_RE.search(ahead)
+            for ahead in lines[index:index + 16]:
+                match = (
+                    METHOD_RE.search(ahead)
+                    or LITERAL_METHOD_RE.search(ahead)
+                    or BUILDER_METHOD_RE.search(ahead)
+                )
                 if match:
-                    verb = match.group(1)
+                    verb = match.group(1).upper()
                     break
             if verb is None:
                 for behind in reversed(lines[max(0, index - 5):index]):
