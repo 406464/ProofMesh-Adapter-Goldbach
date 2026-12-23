@@ -84,6 +84,54 @@ impl AdapterRuntime {
         {
             return Ok(None);
         }
+        if self.config.task_gateway {
+            let Some((desk, id)) = sub
+                .delivery_id
+                .strip_prefix("merged:")
+                .and_then(|v| v.split_once(':'))
+            else {
+                return Ok(None);
+            };
+            let (binding, content, model, harness) = if matches!(usage, TargetUse::Reconcile) {
+                (
+                    Some((desk.to_string(), String::new())),
+                    String::new(),
+                    "unknown".to_string(),
+                    "other".to_string(),
+                )
+            } else {
+                let task = self.task_detail(&sub.delivery_id).await?;
+                if task["version"] != sub.merge_version
+                    || task["content_sha256"] != sub.source_sha256
+                    || !self.check_task_for_send(desk, id, &task).await?
+                {
+                    return Ok(None);
+                }
+                (
+                    Some((
+                        desk.to_string(),
+                        task["account"].as_str().unwrap_or_default().to_owned(),
+                    )),
+                    task["content"].as_str().unwrap_or("").to_string(),
+                    task["model"].as_str().unwrap_or("unknown").to_string(),
+                    task["harness"].as_str().unwrap_or("other").to_string(),
+                )
+            };
+            return Ok(Some(CheckedTarget {
+                generation: None,
+                target: DispatchTarget {
+                    binding,
+                    submission_key: sub.key.clone(),
+                    task_id: id.to_string(),
+                    delivery_id: sub.delivery_id.clone(),
+                    merge_version: sub.merge_version,
+                    source_sha256: sub.source_sha256.clone(),
+                    content,
+                    model,
+                    harness,
+                },
+            }));
+        }
         let detail = match self
             .host
             .get_delivery(&self.config.project_id, &sub.delivery_id)
@@ -158,9 +206,23 @@ impl AdapterRuntime {
             .as_str()
             .unwrap_or("proofmesh-v4")
             .to_string();
+        let mut binding = None;
+        if self.config.problems() != ["goldbach"] {
+            let cache = self.store.load_catalogue_cache()?;
+            let Some(entry) = cache.get(&task_id) else {
+                return Ok(None);
+            };
+            if matches!(usage, TargetUse::Submit)
+                && (!entry.listed || !self.config.problems().contains(&entry.problem.as_str()))
+            {
+                return Ok(None);
+            }
+            binding = Some((entry.problem.clone(), String::new()));
+        }
         Ok(Some(CheckedTarget {
             generation,
             target: DispatchTarget {
+                binding,
                 submission_key: sub.key.clone(),
                 task_id,
                 delivery_id: sub.delivery_id.clone(),

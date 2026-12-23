@@ -6,6 +6,7 @@
 mod delivery;
 mod settle;
 mod sync;
+mod tasks;
 
 use self::delivery::{allows_root, TargetUse};
 use crate::adapter::{
@@ -16,7 +17,7 @@ use crate::config::{ConfigError, RuntimeConfig};
 use crate::cutover_store::{CutoverStore, StoreError};
 use crate::goldbach_sync::Source;
 use crate::http_client::{
-    DispatchGuardRequest, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient,
+    DispatchGuardRequest, DispatchTarget, GatewayBridge, GoldbachSiteClient, ProofMeshHostClient,
     QueryStatusOutcome, SubmitOutcome, TransportError,
 };
 use crate::problem_pass::{ratio_vector, StagedProblemPass};
@@ -244,10 +245,13 @@ impl AdapterRuntime {
         let mut newly_assigned: Vec<(String, u64)> = Vec::new();
 
         for _ in 0..200 {
-            let page = self
-                .host
-                .list_deliveries(&self.config.project_id, after.as_deref(), 50)
-                .await?;
+            let page = if self.config.task_gateway {
+                self.task_page().await?
+            } else {
+                self.host
+                    .list_deliveries(&self.config.project_id, after.as_deref(), 50)
+                    .await?
+            };
             let items = page
                 .get("items")
                 .or_else(|| page.get("deliveries"))
@@ -274,9 +278,11 @@ impl AdapterRuntime {
                 let root = allows_root(item);
                 if kind == "delivery.accepted"
                     && (!project_authorized
-                        || item["project_id"].as_str() != Some(self.config.project_id.as_str())
-                        || item["is_current"].as_bool() != Some(true)
-                        || !root)
+                        || !root
+                        || (!self.config.task_gateway
+                            && (item["project_id"].as_str()
+                                != Some(self.config.project_id.as_str())
+                                || item["is_current"].as_bool() != Some(true))))
                 {
                     continue;
                 }
@@ -321,7 +327,8 @@ impl AdapterRuntime {
 
                 // Real v4 list rows have no root flag. Resolve the gap binding
                 // before a new accepted event can advance this track's version.
-                if is_new_pos
+                if !self.config.task_gateway
+                    && is_new_pos
                     && kind == "delivery.accepted"
                     && evidence_level == "l2_merged"
                     && self
@@ -358,7 +365,12 @@ impl AdapterRuntime {
                         authorization_version: event_grant,
                     },
                 };
-                match self.adapter.ingest(&self.writer, envelope, ts) {
+                match self.adapter.ingest_from_feed(
+                    &self.writer,
+                    envelope,
+                    ts,
+                    self.config.task_gateway,
+                ) {
                     Ok(receipt) => {
                         if !receipt.deduplicated {
                             if is_new_pos {
@@ -378,7 +390,7 @@ impl AdapterRuntime {
                 }
             }
             let next_after = page["next_after"].as_str().map(str::to_string).or(last_id);
-            if items.len() < 50 || next_after == after {
+            if self.config.task_gateway || items.len() < 50 || next_after == after {
                 break;
             }
             after = next_after;
@@ -630,7 +642,7 @@ impl AdapterRuntime {
                             ts,
                         )?;
                         self.persist_reconciled_with_staged_pass(
-                            &target.task_id,
+                            &target,
                             &receipt_id,
                             run_id,
                             version,
@@ -683,13 +695,16 @@ impl AdapterRuntime {
                 deferred += 1;
                 continue;
             };
-            let before = self.adapter.submissions[&key].clone();
-            let (lease_epoch, manifest_version) = candidate
-                .generation
-                .clone()
-                .expect("submit target carries Host generation");
             let target = candidate.target.clone();
-            let guard_id = uuid::Uuid::new_v4().to_string();
+            if self.config.task_gateway && !bridge.checkout_ready(&target.task_id) {
+                deferred += 1;
+                continue;
+            }
+            let before = self.adapter.submissions[&key].clone();
+            let guard_id = candidate
+                .generation
+                .as_ref()
+                .map(|_| uuid::Uuid::new_v4().to_string());
             let environment_digest = self.guard_environment_digest();
             let effect = self.adapter.record_fact(
                 &self.writer,
@@ -707,9 +722,9 @@ impl AdapterRuntime {
                     continue;
                 }
             };
-            {
+            if let Some(ref gid) = guard_id {
                 let durable = self.adapter.submissions.get_mut(&key).unwrap();
-                durable.dispatch_guard_id = Some(guard_id.clone());
+                durable.dispatch_guard_id = Some(gid.clone());
                 durable.dispatch_guard_work_id = Some(target.task_id.clone());
                 durable.dispatch_guard_project_id = Some(self.config.project_id.clone());
                 durable.dispatch_guard_host_digest = Some(environment_digest);
@@ -721,8 +736,8 @@ impl AdapterRuntime {
             // First durable Dispatching checkpoint also records acquiring guard and rollback budget.
             self.adapter.persist(&self.writer, &self.config.db_path)?;
 
-            // Bind the durable attempt to the same Host generation. No
-            // gateway call has begun, so a failed check is safe to roll back.
+            // Bind the durable attempt to the same Host generation / task state.
+            // No gateway call has begun, so a failed check is safe to roll back.
             let checked = self.build_dispatch_target(&key, TargetUse::Submit).await;
             if !matches!(&checked, Ok(Some(current)) if current == &candidate) {
                 self.adapter.submissions.insert(key, before);
@@ -731,42 +746,50 @@ impl AdapterRuntime {
                 deferred += 1;
                 continue;
             }
-            let guard_request = DispatchGuardRequest {
-                guard_id: guard_id.clone(),
-                delivery_id: target.delivery_id.clone(),
-                work_version: target.merge_version,
-                lease_epoch,
-                manifest_version,
-                bench_id: self.config.bench_id.clone(),
-                kind: self.config.work_kind.clone(),
-                content_sha256: target.source_sha256.clone(),
-            };
-            if self
-                .host
-                .acquire_dispatch_guard(&self.config.project_id, &target.task_id, &guard_request)
-                .await
-                .is_err()
+            if let (Some((lease_epoch, manifest_version)), Some(gid)) =
+                (candidate.generation.clone(), guard_id)
             {
-                // A failed response can still mean the Host created the guard.
-                // Keep its durable ID unless idempotent release confirms cleanup.
+                let guard_request = DispatchGuardRequest {
+                    guard_id: gid.clone(),
+                    delivery_id: target.delivery_id.clone(),
+                    work_version: target.merge_version,
+                    lease_epoch,
+                    manifest_version,
+                    bench_id: self.config.bench_id.clone(),
+                    kind: self.config.work_kind.clone(),
+                    content_sha256: target.source_sha256.clone(),
+                };
                 if self
                     .host
-                    .release_dispatch_guard(&self.config.project_id, &target.task_id, &guard_id)
+                    .acquire_dispatch_guard(
+                        &self.config.project_id,
+                        &target.task_id,
+                        &guard_request,
+                    )
                     .await
-                    .is_ok()
+                    .is_err()
                 {
-                    self.adapter.submissions.insert(key.clone(), before);
-                    self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    // A failed response can still mean the Host created the guard.
+                    // Keep its durable ID unless idempotent release confirms cleanup.
+                    if self
+                        .host
+                        .release_dispatch_guard(&self.config.project_id, &target.task_id, &gid)
+                        .await
+                        .is_ok()
+                    {
+                        self.adapter.submissions.insert(key.clone(), before);
+                        self.adapter.persist(&self.writer, &self.config.db_path)?;
+                    }
+                    deferred += 1;
+                    continue;
                 }
-                deferred += 1;
-                continue;
+                self.adapter
+                    .submissions
+                    .get_mut(&key)
+                    .unwrap()
+                    .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Sending);
+                self.adapter.persist(&self.writer, &self.config.db_path)?;
             }
-            self.adapter
-                .submissions
-                .get_mut(&key)
-                .unwrap()
-                .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Sending);
-            self.adapter.persist(&self.writer, &self.config.db_path)?;
             match bridge.submit(&target).await {
                 SubmitOutcome::Accepted {
                     receipt_id,
@@ -787,7 +810,7 @@ impl AdapterRuntime {
                             ts,
                         )?;
                         self.persist_reconciled_with_staged_pass(
-                            &target.task_id,
+                            &target,
                             &receipt_id,
                             run_id,
                             version.or_else(|| {
@@ -825,11 +848,11 @@ impl AdapterRuntime {
                     deferred += 1;
                 }
                 SubmitOutcome::OutcomeUnknown => {
-                    self.adapter
-                        .submissions
-                        .get_mut(&key)
-                        .unwrap()
-                        .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Unknown);
+                    let sub = self.adapter.submissions.get_mut(&key).unwrap();
+                    if sub.dispatch_guard_id.is_some() {
+                        sub.dispatch_guard_phase =
+                            Some(crate::adapter::DispatchGuardPhase::Unknown);
+                    }
                     self.adapter.record_fact(
                         &self.writer,
                         GatewayFact::OutcomeUnknown {
@@ -859,12 +882,14 @@ impl AdapterRuntime {
             {
                 continue;
             }
+            let expected_desk = pass.desk.as_deref().unwrap_or(&self.config.desk);
             let Some(sub) = self.adapter.submissions.values().find(|s| {
                 s.status == SubmissionStatus::Reconciled
                     && s.official_receipt
                         .as_ref()
                         .is_some_and(|r| r.receipt_id == pass.receipt_key)
-                    && self.config.desk == pass.desk.as_deref().unwrap_or_default()
+                    && (self.config.desk == expected_desk
+                        || self.config.problems().contains(&expected_desk))
                     && s.project_id == work_track_id(&self.config.project_id, &pass.task_id)
             }) else {
                 continue;
@@ -888,7 +913,7 @@ impl AdapterRuntime {
                     && version == Some(sub.merge_version)
                 {
                     self.store.fill_staged_pass_metadata(
-                        self.config.desk.as_str(),
+                        expected_desk,
                         &pass.receipt_key,
                         &pass.task_id,
                         run_id,
@@ -959,7 +984,7 @@ impl AdapterRuntime {
     /// one SQLite `BEGIN IMMEDIATE` transaction.
     fn persist_reconciled_with_staged_pass(
         &mut self,
-        task_id: &str,
+        target: &DispatchTarget,
         receipt_key: &str,
         run_id: Option<u64>,
         version: Option<u64>,
@@ -977,15 +1002,21 @@ impl AdapterRuntime {
         }
         let pass = StagedProblemPass {
             receipt_key: receipt_key.to_string(),
-            task_id: task_id.to_string(),
-            desk: Some(self.config.desk.clone()),
+            task_id: target.task_id.clone(),
+            desk: Some(
+                target
+                    .binding
+                    .as_ref()
+                    .map(|(d, _)| d.clone())
+                    .unwrap_or_else(|| self.config.desk.clone()),
+            ),
             ratio_vector: ratios,
             captured_at: now,
             confirmed: false,
             confirmed_points: 0.,
             confirmed_verdict: None,
             confirmed_awards: None,
-            gap: Some(task_id.to_string()),
+            gap: Some(target.task_id.clone()),
             run_id,
             version,
             total_points,
@@ -1023,6 +1054,8 @@ impl AdapterRuntime {
         Ok(json!({
             "project_id": self.config.project_id,
             "desk": self.config.desk,
+            "problems":self.config.problems(),
+            "task_gateway":self.config.task_gateway,
             "writer": self.writer,
             "contiguous_position": self.adapter.contiguous_position,
             "submissions": self.adapter.submissions.len(),
@@ -1176,6 +1209,8 @@ mod dispatch_lock_tests {
             manifest_version: "0.1.0".into(),
             work_kind: "theorem".into(),
             desk: "D1".into(),
+            desks: vec![],
+            task_gateway: false,
             writer_id: "w1".into(),
             writer_epoch: 1,
             full_sync_interval_secs: 300.,
