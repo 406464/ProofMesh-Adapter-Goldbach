@@ -117,8 +117,8 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 
 **出站 HTTP 的重试与上限**
 
-- 连接超时 10 秒、单请求 30 秒；响应边读边计数，Host JSON 上限 1 MiB，`distributions` 请求与响应各 64 KiB。
-- 关闭 reqwest 的自动重试：POST 不会被传输层盲目重发。429 的处理按路径区分：`sync` 读目录/题目时保存 `retry_after`（`Retry-After`，1–3600 秒截断）并返回 `deferred`，到期后再试；`settle` 上报时只置 `rate_limited` 并结束本轮上报、不增加尝试次数，待上报记录会在下一个 daemon 周期（默认 15 秒）再试，不等 `Retry-After`。其它非 2xx 作为本轮错误返回，`daemon` 记日志后在下一轮 tick 继续，不在原地重试。
+- 连接超时 10 秒、单请求 30 秒；响应边读边计数，Host 常规 JSON（含整题网关列表 `GET /api/admin/goldbach`）上限 1 MiB，整题详情 `GET /api/admin/goldbach/{id}` 上限 5 MiB；`distributions` 请求与响应各 64 KiB。
+- 关闭 reqwest 的自动重试：POST 不会被传输层盲目重发。429 的处理按路径区分：`sync` 读目录/题目时保存 `retry_after`（`Retry-After`，1–3600 秒截断）并返回 `deferred`，到期后再试；`settle` 上报时只置 `rate_limited` 并结束本轮上报、不增加尝试次数，待上报记录会在下一个 daemon 周期（默认 15 秒）再试，不等 `Retry-After`。`settle` 上报遇其它非 2xx（如 5xx）时不结束本轮也不报 tick 错误，而是按批次累加尝试次数并继续处理其它批次，`settle_tick` 仍返回成功（`errors` 只统计本地应用失败，排障要看批次状态）；同一批次累计 10 次（`MAX_REPORT_ATTEMPTS`）后置 `report_stuck`，之后不再自动上报。`sync` 等其它路径的非 2xx 才作为本轮错误返回，`daemon` 记日志后在下一轮 tick 继续，不在原地重试。
 - 结果不明（超时、连接中断、CLI 非零退出或输出解析失败）时先对账/查询，再决定是否重试；不确定状态下的 dispatch guard 保留，不靠超时释放。详见 [docs/CUTOVER_AND_ROLLBACK.md](docs/CUTOVER_AND_ROLLBACK.md) 第 5 节。
 
 **写入点（远端 + 本机，就这些）**
