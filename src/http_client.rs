@@ -11,7 +11,7 @@
 //! - `GoldbachSiteClient` calls ONLY real upstream endpoints:
 //!   `GET /api/task?lemma=<id>` and signed `POST /api/internal/proofmesh/distributions`.
 
-use crate::cutover_store::ScoreLedgerEvent;
+mod settlement;
 use crate::goldbach_report::{
     parse_report_response, sign_headers, ReportOutcome, Roster, DISTRIBUTIONS_PATH,
 };
@@ -61,6 +61,8 @@ pub enum TransportError {
     RequestTooLarge { limit: usize },
     #[error("malformed response payload")]
     Decode,
+    #[error("missing or mismatched Host settlement acknowledgement")]
+    SettlementAck,
     #[error("gateway command did not start")]
     CommandNotStarted,
     #[error("gateway command failed: {0}")]
@@ -198,6 +200,17 @@ impl ProofMeshHostClient {
         url: Url,
         body: Option<&Value>,
     ) -> Result<Value, TransportError> {
+        self.send_json_with_status(method, url, body)
+            .await
+            .map(|(_, value)| value)
+    }
+
+    async fn send_json_with_status(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, Value), TransportError> {
         let limit = MAX_API_RESPONSE_BYTES;
         let mut req = self.client.request(method, url);
         if let Some(tok) = &self.token {
@@ -224,7 +237,9 @@ impl ProofMeshHostClient {
             });
         }
         let bytes = read_body_capped(response, limit).await?;
-        serde_json::from_slice(&bytes).map_err(|_| TransportError::Decode)
+        serde_json::from_slice(&bytes)
+            .map(|value| (status, value))
+            .map_err(|_| TransportError::Decode)
     }
 
     /// `GET /api/v4/projects/{project}`
@@ -380,32 +395,6 @@ impl ProofMeshHostClient {
             "/api/v4/projects/{project_id}/deliveries/{delivery_id}"
         ))?;
         self.send_json(Method::GET, url, None).await
-    }
-
-    /// Push one idempotent settled/reversed ledger event to an explicitly configured
-    /// ProofMesh Host settlement sink endpoint (`PROOFMESH_SETTLEMENT_SINK_URL`).
-    ///
-    /// Enforces same-origin against `self.base_url` before sending `PROOFMESH_TOKEN`.
-    pub async fn push_settlement_event(
-        &self,
-        sink_url: &Url,
-        event: &ScoreLedgerEvent,
-    ) -> Result<Value, TransportError> {
-        if sink_url.origin() != self.base_url.origin() {
-            return Err(TransportError::InvalidUrl);
-        }
-        let payload = json!({
-            "event_id": event.event_id,
-            "source": event.source,
-            "member_id": event.member_id,
-            "subject": event.subject,
-            "points": event.points,
-            "reversal_of": event.reversal_of,
-            "idempotency_key": event.idempotency_key,
-            "created_at": event.created_at,
-        });
-        self.send_json(Method::POST, sink_url.clone(), Some(&payload))
-            .await
     }
 }
 

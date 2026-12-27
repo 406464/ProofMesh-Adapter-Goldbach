@@ -265,6 +265,7 @@ esac
     let env_text = fs::read_to_string(&env_dump).unwrap();
     assert!(env_text.contains("GOLDBACH_SITE=https://www.goldbach.tech"));
     assert!(!env_text.contains("PROOFMESH_TOKEN"));
+    assert!(!env_text.contains("PROOFMESH_SETTLEMENT_TOKEN"));
 
     // 3. A CLI receipt for another source is not accepted as this request's receipt.
     fs::write(&mode_file, "wrong_sha").unwrap();

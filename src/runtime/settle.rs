@@ -18,7 +18,7 @@ impl AdapterRuntime {
     /// `cluster_roster` when non-empty. Never wipes an existing local roster on
     /// transport error or empty response; falls back to the cached SQLite roster.
     pub(super) async fn sync_roster_from_host(&self) -> Result<Roster, RuntimeError> {
-        match self.host.get_project_roster(&self.config.project_id).await {
+        match self.host.configured_roster(&self.config).await {
             Ok(live) if !live.is_empty() => {
                 self.store.save_roster(&live)?;
                 return Ok(live);
@@ -55,10 +55,7 @@ impl AdapterRuntime {
             return Err(StoreError::Conflict("pass is not awaiting roster approval".into()).into());
         }
 
-        let mut live = self
-            .host
-            .get_project_roster(&self.config.project_id)
-            .await?;
+        let mut live = self.host.configured_roster(&self.config).await?;
         let mut approved = Roster::new();
         let mut uids = BTreeSet::new();
         for (member, uid) in members {
@@ -320,9 +317,9 @@ impl AdapterRuntime {
     }
 
     async fn push_unpushed_settlements(&self, now: f64) -> Result<(usize, usize), RuntimeError> {
-        let Some(sink_url) = &self.config.settlement_sink_url else {
+        if self.config.settlement_sink_url.is_none() {
             return Ok((0, 0));
-        };
+        }
         let mut pushed = 0usize;
         let mut push_errors = 0usize;
         let mut failed_parents: BTreeSet<String> = BTreeSet::new();
@@ -336,7 +333,11 @@ impl AdapterRuntime {
                 // was rejected by the Host sink in this tick.
                 continue;
             }
-            match self.host.push_settlement_event(sink_url, &event).await {
+            match self
+                .host
+                .push_configured_settlement(&self.config, &event)
+                .await
+            {
                 Ok(_) => {
                     self.store.mark_ledger_event_pushed(&event.event_id, now)?;
                     pushed += 1;

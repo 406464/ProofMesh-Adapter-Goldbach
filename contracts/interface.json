@@ -132,6 +132,9 @@
     "PROOFMESH_SETTLEMENT_SINK_URL": [
       "src/config.rs"
     ],
+    "PROOFMESH_SETTLEMENT_TOKEN": [
+      "src/config.rs"
+    ],
     "PROOFMESH_TOKEN": [
       "src/config.rs"
     ],
@@ -152,7 +155,7 @@
       "methods": [
         "POST"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/settlement.rs",
       "path": "${PROOFMESH_SETTLEMENT_SINK_URL}",
       "templated": true
     },

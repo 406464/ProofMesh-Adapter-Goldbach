@@ -196,10 +196,8 @@ impl AdapterRuntime {
                 fresh
             }
         };
-        let host = ProofMeshHostClient::new(
-            config.proofmesh_base_url.clone(),
-            config.proofmesh_token.clone(),
-        )?;
+        let host_url = config.proofmesh_base_url.clone();
+        let host = ProofMeshHostClient::new(host_url, config.proofmesh_token.clone())?;
         let site =
             GoldbachSiteClient::new(config.goldbach_site.clone(), config.goldbach_token.clone())?;
         Ok(Self {
@@ -1401,6 +1399,7 @@ mod dispatch_lock_tests {
             db_path: nested_dir.join("adapter.sqlite3"),
             proofmesh_base_url: reqwest::Url::parse("https://pm.example").unwrap(),
             proofmesh_token: None,
+            settlement_token: None,
             settlement_sink_url: None,
             goldbach_site: reqwest::Url::parse("https://www.goldbach.tech").unwrap(),
             goldbach_token: None,
