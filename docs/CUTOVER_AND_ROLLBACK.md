@@ -34,7 +34,8 @@
 - `GOLDBACH_SITE` + `GOLDBACH_TOKEN`（可选）：`GOLDBACH_SITE` 默认 `https://www.goldbach.tech`（同样执行根路径 Origin 校验）；`GOLDBACH_TOKEN` 仅发往 `GOLDBACH_SITE` 的题目读取端点。
 - `PROOFMESH_REPORT_SECRET` + `PROOFMESH_REPORT_SIGNER_UID`：仅用于对 `POST /api/internal/proofmesh/distributions` 计算 `X-PM-Uid` / `X-PM-Time` / `X-PM-Signature` HMAC-SHA256；任一缺失时，`settle` 返回 `{"state":"parked","reason":"missing_report_secret_or_signer_uid"}`，不发未签名请求。
 - `PROOFMESH_PROJECT_ID` / `PROOFMESH_BENCH_ID` / `PROOFMESH_MANIFEST_VERSION` / `PROOFMESH_WORK_KIND`：映射 `/api/v4/projects/{project}/work` 的 `NewWork` 契约字段。
-- `PROOFMESH_SETTLEMENT_SINK_URL`（可选）：ProofMesh Host 公开积分回流接口完整 URL（允许非根路径，仍强制 HTTPS 或字面回环并禁止凭据/query/fragment，且**必须与 `PROOFMESH_BASE_URL` 同源**，否则配置校验与发送前校验均拒绝；见第 2 节最小缺口说明）。
+- 可选的 `PROOFMESH_SETTLEMENT_SINK_URL` 指向同源 Host 结算接口。v4 路径须与当前项目一致，不能携带凭据、查询参数或片段。
+- 可选的 `PROOFMESH_SETTLEMENT_TOKEN` 仅用于当前项目的名册读取和记账。启用时须同时配置当前项目的 v4 结算地址。变量未设置时沿用 `PROOFMESH_TOKEN`。空值、含空白或非 ASCII 字符的值会导致配置校验失败。鉴权失败后不会切换身份重试。
 - `PROOFMESH_RUST_GOLDBACH_CLI` + `PROOFMESH_RUST_GOLDBACH_STATE_DIR`：必须均为绝对路径，且 CLI 规范化路径不得位于 `state_dir` 内。`sync` / `reconcile` / `dispatch` / `once` / `daemon` 强制要求。
 - `PROOFMESH_GOLDBACH_ACCOUNT`：多研究台模式（`PROOFMESH_GOLDBACH_DESKS` 非默认单台 `goldbach`）必填，用于绑定每题租约账号句柄；设置时禁止为空白。
 - `PROOFMESH_ADAPTER_MAX_LIST_PAGES`：Host 分页列表扫描最大页数上限（默认 `2000`，必须 `>= 1`），超限时 fail-loud 返回截断错误而非静默丢页。
@@ -100,13 +101,18 @@
 - **`sync` 路径**：主站 HTTP 429 或 CLI stderr 429 提示会按 `Retry-After`（截断至 `[1, 3600]` 秒，默认 60s）写入 `sync_checkpoints` 并返回 `deferred`，到期后再试；单题详情读取的非 429 错误计入 `fetch_errors` 并继续扫描其余题目，而 Host `get_project`/`list_work`/`create_work` 或目录读取非 429 失败直接返回本轮错误。
 - **优先同步**每轮最多读取 32 条详情，按研究台轮流取题。检查点的 `priority_cursor` 保存各台上次尝试的题号和最近一次处理的研究台。全量刷新保留游标，重启后从下一条在列题号继续，到末尾后回到开头。旧检查点没有游标时从头开始。遇到 429 时保留此前的进度，限流的题目留待重试。其他读取失败的题目在轮转一周后重试。
 - **`reconcile` / `dispatch` 路径**：未知结果（网络超时、CLI 非零退出、输出解析异常、在 `Sending` 阶段崩溃）绝不自动重试，必须先经 `status --json` 对账；仅收到权威 `NotFound` 或明确 `ConfirmedAbsent` 时才允许按状态机退避重试。
-- **`settle` 路径**：`POST /api/internal/proofmesh/distributions` 遇 429 时设置 `rate_limited: true` 并中止本轮上报，**不增加 `report_attempts` 且不等待 `Retry-After`**（下次 `settle` 或 `daemon` 周期默认 15s 再试）；其它网络/HTTP 错误会递增 `report_attempts`（达到 `MAX_REPORT_ATTEMPTS = 10` 后标记 `report_stuck = true`）并继续处理后续批次；`POST $PROOFMESH_SETTLEMENT_SINK_URL` 遇错立即中止本轮推送并保留 `host_pushed_at` 为空，下轮按 `idempotency_key` 幂等补推。
+- `settle` 向研究台上报时，429 会设置 `rate_limited` 并结束本轮上报，不消耗尝试次数。其他通信错误累计到 `MAX_REPORT_ATTEMPTS = 10` 后标记为 `report_stuck`。向 Host 投递的失败另计入 `host_push_errors`。400、409、422 会跳过该事件及本轮依赖它的冲销，其他事件可继续。其余错误和不匹配的回执会暂停本轮投递。下轮使用原幂等键补推。
 - **`daemon` 路径**：单个子 tick 返回错误仅记 stderr 日志并在下一个周期继续调度，不在原地重试，也不导致进程退出。
 
-### 主仓公开 API 最小缺口（Cutover-2B `#1017` 摘除主仓账本写路径前需补齐）
-- 当前适配器侧通过可选 `PROOFMESH_SETTLEMENT_SINK_URL` 预留了向 Host 回流 `internal_score_events` 的幂等写入接口（Host 侧清理与契约追踪见 `ProofMesh-org/ProofMesh#1165`）。
-- 最小补充契约建议在 `ProofMesh` 提单新增幂等接口 `POST /api/v4/projects/{project}/settlements`（受独立服务 Bearer Token 鉴权），接收 `{event_id, source, member_id, subject, points, reversal_of, idempotency_key, created_at}` 并按 `idempotency_key` 幂等落库（兼容 `problem_pass` 与 `reversal` 事件）。
-- 本适配器已在本地 SQLite `score_ledger_events.host_pushed_at` 精确跟踪每笔已回流/待回流事件，2xx 确认前绝不丢弃。
+### Host 项目名册与积分回流
+
+[Host v4](https://github.com/ProofMesh-org/ProofMesh/blob/5644156e8738169135319bbaf0f9a7892386457a/rust/crates/pm-router/src/routes/projects.rs#L497-L507) 对名册和结算分别检查管理员读写权限。派发保护要求当前项目负责人。使用双凭据时，常规项目操作继续使用负责人身份。单独的结算凭据只随 `GET /api/v4/projects/{project}/roster` 和 `POST /api/v4/projects/{project}/settlements` 发送。它不会传给研究台或 CLI 子进程。该限制在适配器侧生效，Host 管理员凭据本身仍是高权限凭据。
+
+1. 上线前核对 Host、项目、专用 SQLite 文件及写入者代次。确认负责人可以操作派发保护，核对名册中的成员绑定。名册读取失败时可能使用已有缓存，不能只凭缓存数量判断鉴权成功。
+2. 将 `PROOFMESH_SETTLEMENT_SINK_URL` 设为 Host 同源的 `/api/v4/projects/{project}/settlements` 完整地址。需要分离身份时由密钥管理注入 `PROOFMESH_SETTLEMENT_TOKEN`。既有同源自定义接收端可继续使用原单凭据模式和原应答格式。自建 v4 接收端须先升级为 [Host 回执格式](https://github.com/ProofMesh-org/ProofMesh/blob/5644156e8738169135319bbaf0f9a7892386457a/rust/crates/pm-data/src/repo/projects/settlement.rs#L128-L176)。
+3. v4 回流只在 HTTP 200 且 `event_id`、`idempotency_key` 与原事件匹配、`deduplicated` 为布尔值时写入 `host_pushed_at`。首次写入和相同事件重放均可确认。单独的 `{"ok":true}` 或 HTTP 202 会保留待推事件。观察 `host_push_errors`、`host_events_pushed` 与 `status` 的 `unpushed_ledger_events`。签名配置缺失时仍可补推本地已有流水。
+4. 如需暂停回流，先停止写入进程并同时移除两项结算配置，保留原 SQLite 和幂等键。恢复前按原项目核对待推事件。已有 `host_pushed_at` 的历史记录需人工核对，升级不会自动重发。
+
 
 ---
 
@@ -114,7 +120,7 @@
 
 1. 确认 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` 与 `python3 tools/contract_dump.py --check` 全部通过。
 2. 确认待切换的 `PROOFMESH_ADAPTER_DB_PATH` 所在磁盘具备持久存储与定期 SQLite 一致性备份能力。
-3. 核对凭证严格隔离：`PROOFMESH_TOKEN`、`PROOFMESH_REPORT_SECRET`、`GOLDBACH_TOKEN` 各自独立，确认日志与 `status` 输出不包含明文凭据。
+3. 核对 `PROOFMESH_TOKEN`、可选的 `PROOFMESH_SETTLEMENT_TOKEN`、`PROOFMESH_REPORT_SECRET` 和 `GOLDBACH_TOKEN` 的使用范围，确认日志与 `status` 输出不包含明文凭据。
 4. 在计划停服窗口内停止主仓内置 Goldbach 同步/上传/报备循环（确保新旧写入方绝不同时运行）。
 5. 对主仓现有 `goldbach_outbox`、`problem_pass_staging`、`internal_score_events` 与 `github_members` 导出只读快照备份。
 

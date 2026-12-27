@@ -82,6 +82,8 @@ pub struct RuntimeConfig {
     pub proofmesh_base_url: Url,
     /// Bearer token for ProofMesh Host `/api/v4/projects` (NEVER sent to Goldbach site).
     pub proofmesh_token: Option<String>,
+    /// Only for the configured project's Host admin roster and settlement endpoints.
+    pub settlement_token: Option<String>,
     /// Optional explicit ProofMesh Host endpoint for pushing settled/reversed score-ledger events.
     pub settlement_sink_url: Option<Url>,
     /// External Goldbach main site origin (default `https://www.goldbach.tech`).
@@ -131,7 +133,56 @@ pub struct RuntimeConfig {
     pub breaker_auto_pause: bool,
 }
 
+pub(crate) fn is_v4_project_path(url: &Url) -> bool {
+    url.path_segments()
+        .is_some_and(|parts| parts.take(3).eq(["api", "v4", "projects"]))
+}
+
 impl RuntimeConfig {
+    pub(crate) fn validate_settlement_target(&self) -> Result<(), ConfigError> {
+        if let Some(token) = &self.settlement_token {
+            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(ConfigError::Invalid(
+                    "PROOFMESH_SETTLEMENT_TOKEN",
+                    "expected a nonempty bearer token",
+                ));
+            }
+            if self.settlement_sink_url.is_none() {
+                return Err(ConfigError::Missing("PROOFMESH_SETTLEMENT_SINK_URL"));
+            }
+        }
+        let Some(url) = &self.settlement_sink_url else {
+            return Ok(());
+        };
+        if url.origin() != self.proofmesh_base_url.origin() {
+            return Err(ConfigError::Invalid(
+                "PROOFMESH_SETTLEMENT_SINK_URL",
+                "must share origin with PROOFMESH_BASE_URL to prevent token leakage",
+            ));
+        }
+        if self.settlement_token.is_some() || is_v4_project_path(url) {
+            let id = self.project_id.as_str();
+            if validate_origin(self.proofmesh_base_url.as_str()).is_none()
+                || validate_endpoint_url(url.as_str()).is_none()
+                || !(1..=128).contains(&id.len())
+                || !id.as_bytes()[0].is_ascii_alphanumeric()
+                || id.contains("..")
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+                || !url
+                    .path_segments()
+                    .is_some_and(|parts| parts.eq(["api", "v4", "projects", id, "settlements"]))
+            {
+                return Err(ConfigError::Invalid(
+                    "PROOFMESH_SETTLEMENT_SINK_URL",
+                    "expected the current project's v4 settlements endpoint",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn problems(&self) -> Vec<&str> {
         if self.desks.is_empty() {
             vec!["goldbach"]
@@ -196,14 +247,7 @@ impl RuntimeConfig {
                 "writer_id must be non-empty and writer_epoch >= 1",
             ));
         }
-        if let Some(sink) = &self.settlement_sink_url {
-            if sink.origin() != self.proofmesh_base_url.origin() {
-                return Err(ConfigError::Invalid(
-                    "PROOFMESH_SETTLEMENT_SINK_URL",
-                    "must share origin with PROOFMESH_BASE_URL to prevent token leakage",
-                ));
-            }
-        }
+        self.validate_settlement_target()?;
         if let Some(cli) = &self.goldbach_cli {
             if !cli.is_absolute() {
                 return Err(ConfigError::Invalid(
@@ -285,6 +329,17 @@ impl RuntimeConfig {
 
         // STRICT isolation: GOLDBACH_TOKEN never falls back to PROOFMESH_TOKEN.
         let proofmesh_token = non_empty_env("PROOFMESH_TOKEN");
+        // Only an absent setting opts into the legacy single-token mode.
+        let settlement_token = match env::var("PROOFMESH_SETTLEMENT_TOKEN") {
+            Ok(value) => Some(value),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(ConfigError::Invalid(
+                    "PROOFMESH_SETTLEMENT_TOKEN",
+                    "must be UTF-8",
+                ));
+            }
+        };
         let goldbach_token = non_empty_env("GOLDBACH_TOKEN");
         let report_secret = non_empty_env("PROOFMESH_REPORT_SECRET").map(String::into_bytes);
         let report_signer_uid = env::var("PROOFMESH_REPORT_SIGNER_UID")
@@ -314,6 +369,7 @@ impl RuntimeConfig {
             db_path,
             proofmesh_base_url,
             proofmesh_token,
+            settlement_token,
             settlement_sink_url,
             goldbach_site,
             goldbach_token,
@@ -366,6 +422,10 @@ impl fmt::Debug for RuntimeConfig {
             .field(
                 "proofmesh_token",
                 &self.proofmesh_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "settlement_token",
+                &self.settlement_token.as_ref().map(|_| "[redacted]"),
             )
             .field(
                 "settlement_sink_url",
@@ -446,6 +506,7 @@ mod tests {
             db_path: PathBuf::from("/tmp/test.sqlite3"),
             proofmesh_base_url: Url::parse("https://pm.example").unwrap(),
             proofmesh_token: Some("pmt_super_secret_host_token".into()),
+            settlement_token: Some("test-settlement-only".into()),
             settlement_sink_url: None,
             goldbach_site: Url::parse("https://www.goldbach.tech").unwrap(),
             goldbach_token: Some("gb_super_secret_site_token".into()),
@@ -475,6 +536,7 @@ mod tests {
         };
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("pmt_super_secret_host_token"));
+        assert!(!rendered.contains("test-settlement-only"));
         assert!(!rendered.contains("gb_super_secret_site_token"));
         assert!(!rendered.contains("hmac_super_secret"));
         assert!(rendered.contains("[redacted]"));
@@ -486,6 +548,7 @@ mod tests {
             db_path: PathBuf::from("/tmp/test.sqlite3"),
             proofmesh_base_url: Url::parse("https://pm.example").unwrap(),
             proofmesh_token: Some("pmt_secret".into()),
+            settlement_token: None,
             settlement_sink_url: Some(
                 Url::parse("https://evil.example/api/v4/projects/goldbach/settlements").unwrap(),
             ),
@@ -525,6 +588,31 @@ mod tests {
         cfg.settlement_sink_url =
             Some(Url::parse("https://pm.example/api/v4/projects/goldbach/settlements").unwrap());
         assert!(cfg.validate().is_ok());
+        cfg.settlement_token = Some("settle-only".into());
+        assert!(cfg.validate().is_ok());
+        for bad in [
+            "https://other.example/api/v4/projects/goldbach/settlements",
+            "https://pm.example/api/v4/projects/elsewhere/settlements",
+            "https://pm.example/api/v4/projects/goldbach/work",
+            "https://pm.example/api/v4/projects/goldbach/settlements?extra=1",
+            "https://pm.example/api/v4/projects/goldbach/settlements#fragment",
+            "https://user@pm.example/api/v4/projects/goldbach/settlements",
+            "https://pm.example/custom-sink",
+        ] {
+            let mut invalid = cfg.clone();
+            invalid.settlement_sink_url = Some(Url::parse(bad).unwrap());
+            assert!(invalid.validate().is_err(), "{bad}");
+        }
+        for bad in ["", " ", "contains a space", "a\nb"] {
+            let mut invalid = cfg.clone();
+            invalid.settlement_token = Some(bad.into());
+            assert!(invalid.validate().is_err());
+        }
+        cfg.settlement_sink_url = None;
+        assert!(cfg.validate().is_err());
+        cfg.settlement_token = None;
+        cfg.settlement_sink_url = Some(Url::parse("https://pm.example/custom-sink").unwrap());
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -533,6 +621,7 @@ mod tests {
             db_path: PathBuf::from("/tmp/test.sqlite3"),
             proofmesh_base_url: Url::parse("https://pm.example").unwrap(),
             proofmesh_token: Some("pmt_secret".into()),
+            settlement_token: None,
             settlement_sink_url: None,
             goldbach_site: Url::parse("https://www.goldbach.tech").unwrap(),
             goldbach_token: None,

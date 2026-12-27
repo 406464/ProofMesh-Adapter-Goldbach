@@ -83,6 +83,9 @@ struct MockHostState {
     roster: Vec<Value>,
     fail_roster: bool,
     settlement_events: Vec<Value>,
+    settlement_token: Option<&'static str>,
+    settlement_reply: Option<(StatusCode, Value)>,
+    settlement_attempts: usize,
     settlement_reject_keys: HashMap<String, StatusCode>,
     saw_bad_auth: bool,
 }
@@ -278,11 +281,15 @@ async fn retry_after_caps_overflowing_host_header() {
 }
 
 fn check_host_bearer(headers: &HeaderMap, state: &mut MockHostState) -> bool {
+    check_expected_bearer(headers, state, HOST_TOKEN)
+}
+
+fn check_expected_bearer(headers: &HeaderMap, state: &mut MockHostState, expected: &str) -> bool {
     state.requests += 1;
     let ok = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        == Some(&format!("Bearer {HOST_TOKEN}"));
+        == Some(&format!("Bearer {expected}"));
     if !ok {
         state.saw_bad_auth = true;
     }
@@ -562,7 +569,8 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                  headers: HeaderMap,
                  Path(project): Path<String>| async move {
                     let mut guard = st.lock().unwrap();
-                    if !check_host_bearer(&headers, &mut guard) {
+                    let expected = guard.settlement_token.unwrap_or(HOST_TOKEN);
+                    if !check_expected_bearer(&headers, &mut guard, expected) {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
                     if guard.fail_roster {
@@ -583,7 +591,9 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                  headers: HeaderMap,
                  Json(body): Json<Value>| async move {
                     let mut guard = st.lock().unwrap();
-                    if !check_host_bearer(&headers, &mut guard) {
+                    let expected = guard.settlement_token.unwrap_or(HOST_TOKEN);
+                    guard.settlement_attempts += 1;
+                    if !check_expected_bearer(&headers, &mut guard, expected) {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
                     if guard.fail_settlement_pushes > 0 {
@@ -595,8 +605,26 @@ fn mock_host_router(state: Arc<Mutex<MockHostState>>) -> Router {
                             return status.into_response();
                         }
                     }
-                    guard.settlement_events.push(body);
-                    Json(json!({"ok": true})).into_response()
+                    let prior = guard
+                        .settlement_events
+                        .iter()
+                        .find(|event| event["idempotency_key"] == body["idempotency_key"]);
+                    if prior.is_some_and(|event| event != &body) {
+                        return StatusCode::CONFLICT.into_response();
+                    }
+                    let duplicate = prior.is_some();
+                    let ack = json!({
+                        "event_id": body["event_id"],
+                        "idempotency_key": body["idempotency_key"],
+                        "deduplicated": duplicate,
+                    });
+                    if !duplicate {
+                        guard.settlement_events.push(body);
+                    }
+                    if let Some((status, reply)) = guard.settlement_reply.take() {
+                        return (status, Json(reply)).into_response();
+                    }
+                    Json(ack).into_response()
                 },
             ),
         )
@@ -1007,6 +1035,7 @@ fn test_config(db_path: std::path::PathBuf, host_url: &str, site_url: &str) -> R
         db_path,
         proofmesh_base_url: Url::parse(host_url).unwrap(),
         proofmesh_token: Some(HOST_TOKEN.into()),
+        settlement_token: None,
         settlement_sink_url: Some(
             Url::parse(&format!("{host_url}/api/v4/projects/goldbach/settlements")).unwrap(),
         ),
@@ -3125,7 +3154,8 @@ async fn stale_guard_from_other_project_or_host_is_never_released_or_reused() {
     other_project.project_id = "different-project".into();
     let mut other_host_config = test_config(config.db_path.clone(), &new_url, "http://127.0.0.1:1");
     other_host_config.project_id = "different-project".into();
-    for changed in [other_project, other_host_config] {
+    for mut changed in [other_project, other_host_config] {
+        changed.settlement_sink_url = None;
         let mut recovered = AdapterRuntime::open(changed).unwrap();
         let summary = recovered
             .reconcile_and_dispatch_tick(&bridge, 3)
@@ -4609,18 +4639,11 @@ async fn roster_auto_sync_from_host_drives_settlement_and_preserves_cache_on_err
     assert_eq!(host_state.lock().unwrap().settlement_events.len(), 2);
 }
 
-#[tokio::test]
-async fn parked_settle_tick_drains_unpushed_ledger_to_host_settlements() {
-    let host_state = Arc::new(Mutex::new(MockHostState::default()));
-    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
-    let (host_url, _h) = spawn_router(mock_host_router(host_state.clone())).await;
-    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let db_path = tmp.path().join("parked-drain.sqlite3");
-
+fn seed_pending_events(
+    db_path: &std::path::Path,
+) -> pm_goldbach_adapter::cutover_store::CutoverStore {
     // Seed local SQLite ledger with 2 unpushed settlement events.
-    let store = pm_goldbach_adapter::cutover_store::CutoverStore::open(&db_path).unwrap();
+    let store = pm_goldbach_adapter::cutover_store::CutoverStore::open(db_path).unwrap();
     let roster: Roster = BTreeMap::from([
         ("alice".into(), (101, "alice-gh".into())),
         ("bob".into(), (102, "bob-gh".into())),
@@ -4648,6 +4671,145 @@ async fn parked_settle_tick_drains_unpushed_ledger_to_host_settlements() {
     )
     .unwrap();
     assert_eq!(store.unpushed_ledger_events().unwrap().len(), 2);
+
+    store
+}
+
+#[tokio::test]
+async fn settlement_requires_exact_host_ack_before_marking_pushed_even_across_restart() {
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    let (url, _h) = spawn_router(mock_host_router(host.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("ack.sqlite3");
+    let store = seed_pending_events(&db);
+    let first = &store.unpushed_ledger_events().unwrap()[0];
+    let mut cfg = test_config(db, &url, "http://127.0.0.1:1");
+    cfg.report_secret = None;
+    cfg.report_signer_uid = None;
+    let mut rt = AdapterRuntime::open(cfg.clone()).unwrap();
+    // Simulate Host commit followed by a lost, incomplete, stale, or provisional reply.
+    let valid = json!({"event_id":first.event_id, "idempotency_key":first.idempotency_key,"deduplicated":true});
+    let mut wrong_id = valid.clone();
+    wrong_id["event_id"] = json!("stale");
+    let mut wrong_key = valid.clone();
+    wrong_key["idempotency_key"] = json!("another:member");
+    let mut bad_flag = valid.clone();
+    bad_flag["deduplicated"] = json!("true");
+    let cases = [
+        (StatusCode::OK, json!({"ok":true})),
+        (StatusCode::OK, wrong_id),
+        (StatusCode::OK, wrong_key),
+        (StatusCode::OK, bad_flag),
+        (StatusCode::ACCEPTED, valid),
+    ];
+    for reply in cases {
+        host.lock().unwrap().settlement_reply = Some(reply);
+        let out = rt.settle_tick(&[], 100.0).await.unwrap();
+        assert_eq!(out["host_push_errors"], 1);
+        assert_eq!(out["host_events_pushed"], 0);
+        assert_eq!(store.unpushed_ledger_events().unwrap().len(), 2);
+        assert_eq!(host.lock().unwrap().settlement_events.len(), 1);
+    }
+    drop(rt);
+    let mut restarted = AdapterRuntime::open(cfg).unwrap();
+    let recovered = restarted.settle_tick(&[], 200.0).await.unwrap();
+    assert_eq!(recovered["host_events_pushed"], 2);
+    assert_eq!(recovered["host_push_errors"], 0);
+    assert!(store.unpushed_ledger_events().unwrap().is_empty());
+    assert_eq!(
+        restarted.settle_tick(&[], 300.0).await.unwrap()["host_events_pushed"],
+        0
+    );
+    assert_eq!(host.lock().unwrap().settlement_events.len(), 2);
+}
+
+#[tokio::test]
+async fn separate_credential_only_for_roster_and_settlements_never_falls_back_on_rejection() {
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    let (url, _h) = spawn_router(mock_host_router(host.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("auth.sqlite3");
+    let store = seed_pending_events(&db);
+    let mut cfg = test_config(db, &url, "http://127.0.0.1:1");
+    cfg.settlement_token = Some("settle-only".into());
+    let mut rt = AdapterRuntime::open(cfg).unwrap();
+    // The mock initially accepts only the owner token. A fallback would hide the error.
+    let rejected = rt.settle_tick(&[], 100.0).await.unwrap();
+    assert_eq!(rejected["host_push_errors"], 1);
+    assert_eq!(rejected["host_events_pushed"], 0);
+    assert_eq!(host.lock().unwrap().settlement_attempts, 1);
+    assert_eq!(store.unpushed_ledger_events().unwrap().len(), 2);
+    {
+        let mut h = host.lock().unwrap();
+        h.settlement_token = Some("settle-only");
+        h.saw_bad_auth = false;
+    }
+    let recovered = rt.settle_tick(&[], 200.0).await.unwrap();
+    assert_eq!(recovered["host_events_pushed"], 2);
+    assert_eq!(recovered["host_push_errors"], 0);
+    rt.host.get_project("goldbach").await.unwrap();
+    assert!(!host.lock().unwrap().saw_bad_auth);
+    assert!(store.unpushed_ledger_events().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn settle_cli_reads_dedicated_token_and_rejects_blank_without_contacting_host() {
+    let state = Arc::new(Mutex::new(MockHostState {
+        settlement_token: Some("settle-only"),
+        ..Default::default()
+    }));
+    let (url, _h) = spawn_router(mock_host_router(state.clone())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("cli.sqlite3");
+    let store = seed_pending_events(&db);
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pm-goldbach-adapter"));
+    cmd.env_clear()
+        .env("PROOFMESH_BASE_URL", &url)
+        .env("PROOFMESH_PROJECT_ID", "goldbach")
+        .env("PROOFMESH_TOKEN", HOST_TOKEN)
+        .env(
+            "PROOFMESH_SETTLEMENT_SINK_URL",
+            format!("{url}/api/v4/projects/goldbach/settlements"),
+        )
+        .env("PROOFMESH_ADAPTER_DB_PATH", &db)
+        .env("PROOFMESH_SETTLEMENT_TOKEN", "")
+        .arg("settle");
+    let (mut cmd, invalid) = tokio::task::spawn_blocking(move || {
+        let out = cmd.output().unwrap();
+        (cmd, out)
+    })
+    .await
+    .unwrap();
+    assert!(!invalid.status.success());
+    assert_eq!(state.lock().unwrap().requests, 0);
+    let output = tokio::task::spawn_blocking(move || {
+        cmd.env("PROOFMESH_SETTLEMENT_TOKEN", "settle-only")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("settle-only"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("settle-only"));
+    let ack: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(ack["host_events_pushed"], 2);
+    assert_eq!(ack["host_push_errors"], 0);
+    assert!(store.unpushed_ledger_events().unwrap().is_empty());
+    assert!(!state.lock().unwrap().saw_bad_auth);
+}
+
+#[tokio::test]
+async fn parked_settle_tick_drains_unpushed_ledger_to_host_settlements() {
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let gb_state = Arc::new(Mutex::new(MockGoldbachState::default()));
+    let (host_url, _h) = spawn_router(mock_host_router(host_state.clone())).await;
+    let (site_url, _g) = spawn_router(mock_goldbach_router(gb_state)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("parked-drain.sqlite3");
+
+    let store = seed_pending_events(&db_path);
 
     // Open runtime in parked mode (`report_secret: None, report_signer_uid: None`)
     // with `settlement_sink_url` pointing to Host `POST /api/v4/projects/goldbach/settlements`.

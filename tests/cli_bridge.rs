@@ -150,6 +150,33 @@ async fn cli_that_cannot_start_is_distinct_from_a_failed_command() {
 
 #[tokio::test]
 async fn cli_bridge_stages_and_hashes_proof_enforces_verdict_and_populates_version() {
+    // Inject both credentials only in an isolated test process. Mutating this
+    // process's environment would race other tests on the Rust test harness.
+    if std::env::var("PM_CLI_ISOLATION_FIXTURE").as_deref() != Ok("1") {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli_bridge_stages_and_hashes_proof_enforces_verdict_and_populates_version",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("PM_CLI_ISOLATION_FIXTURE", "1")
+            .env("PROOFMESH_TOKEN", "fixture-owner-only")
+            .env("PROOFMESH_SETTLEMENT_TOKEN", "fixture-settlement-only")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return;
+    }
+    assert_eq!(
+        std::env::var("PROOFMESH_TOKEN").unwrap(),
+        "fixture-owner-only"
+    );
+    assert_eq!(
+        std::env::var("PROOFMESH_SETTLEMENT_TOKEN").unwrap(),
+        "fixture-settlement-only"
+    );
     let tmp = tempfile::tempdir().unwrap();
     let bin_dir = tmp.path().join("bin");
     let state_dir = tmp.path().join("state");
@@ -265,6 +292,9 @@ esac
     let env_text = fs::read_to_string(&env_dump).unwrap();
     assert!(env_text.contains("GOLDBACH_SITE=https://www.goldbach.tech"));
     assert!(!env_text.contains("PROOFMESH_TOKEN"));
+    assert!(!env_text.contains("PROOFMESH_SETTLEMENT_TOKEN"));
+    assert!(!env_text.contains("fixture-owner-only"));
+    assert!(!env_text.contains("fixture-settlement-only"));
 
     // 3. A CLI receipt for another source is not accepted as this request's receipt.
     fs::write(&mode_file, "wrong_sha").unwrap();
