@@ -109,7 +109,7 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 
 - ProofMesh Host（`PROOFMESH_BASE_URL`，`Authorization: Bearer $PROOFMESH_TOKEN`）：`/api/v4/projects` 系列读接口、`POST .../work`、`POST .../work/{work}/dispatch-guard` 与 `.../dispatch-guard/release`。可选的 `PROOFMESH_SETTLEMENT_SINK_URL` 必须与 `PROOFMESH_BASE_URL` 同源，否则配置校验直接拒绝。`PROOFMESH_GOLDBACH_TASK_GATEWAY` 已退役，设置任何非空值都会拒绝启动，并提示迁移到 v4 delivery。
 - Goldbach 主站（`GOLDBACH_SITE`，可选 `GOLDBACH_TOKEN`）：`GET /api/task?lemma=<id>`（默认题桌）、`GET /problems/{slug}/api/task?lemma=<id>`（非默认题桌）与 HMAC-SHA256 签名的 `POST /api/internal/proofmesh/distributions`（`PROOFMESH_REPORT_SECRET` + `PROOFMESH_REPORT_SIGNER_UID`，请求头 `X-PM-Uid` / `X-PM-Time` / `X-PM-Signature`）。`PROOFMESH_TOKEN` 绝不发往主站；`GOLDBACH_TOKEN` 也不会拿来顶替它。
-- 受控 `goldbach` CLI（`PROOFMESH_RUST_GOLDBACH_CLI` 绝对路径 + `PROOFMESH_RUST_GOLDBACH_STATE_DIR`）：子进程环境先清空，只带回 `GOLDBACH_SITE` 和代理/证书类变量（`HTTP(S)_PROXY`、`ALL_PROXY`、`NO_PROXY`、`SSL_CERT_FILE/DIR`），stdin 关闭；`catalogue-status` 在 CLI 可执行文件所在目录跑，`status --json` / `submit` / `claim` 在每题 checkout 里跑。超时：`submit`/`claim` 300 秒、`status` 30 秒、`catalogue-status` 120 秒；stdout 上限 `catalogue-status` 16 MiB、其余 1 MiB，stderr 64 KiB。
+- 受控 `goldbach` CLI（`PROOFMESH_RUST_GOLDBACH_CLI` 绝对路径 + `PROOFMESH_RUST_GOLDBACH_STATE_DIR`）：子进程环境先清空，只带回 `GOLDBACH_SITE` 和代理/证书类变量（`HTTP(S)_PROXY`、`ALL_PROXY`、`NO_PROXY`、`SSL_CERT_FILE/DIR`），stdin 关闭；`catalogue-status` 在 CLI 可执行文件所在目录跑，`status --json` / `submit` 在每题 checkout 里跑。适配器不会自动领取租约。超时：`submit` 300 秒、`status` 30 秒、`catalogue-status` 120 秒；stdout 上限 `catalogue-status` 16 MiB、其余 1 MiB，stderr 64 KiB。
 - 所有 URL 只接受 HTTPS，或测试用的字面回环地址（`localhost` / `127.0.0.1` / `[::1]`）；HTTP 客户端不开重定向。
 
 **出站 HTTP 的重试与上限**
@@ -126,7 +126,7 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 | `POST .../work/{work}/dispatch-guard` 与 `.../dispatch-guard/release` | ProofMesh Host | `reconcile` / `dispatch` / `once` / `daemon` |
 | `POST $PROOFMESH_SETTLEMENT_SINK_URL` | ProofMesh Host（必须同源，可选） | `settle` / `once` / `daemon` |
 | `POST /api/internal/proofmesh/distributions` | Goldbach 主站 | `settle` / `once` / `daemon` |
-| 受控 `goldbach` CLI 的 `submit` / `claim` | Gateway | `reconcile` / `dispatch` / `once` / `daemon` |
+| 受控 `goldbach` CLI 的 `submit` | Gateway | `reconcile` / `dispatch` / `once` / `daemon` |
 | 写 `proof.lean`（或租约指定的 Lean 文件）并 `git add` / `git commit --only` 该文件 | 本机 `PROOFMESH_RUST_GOLDBACH_STATE_DIR/<题号>` 的官方 checkout | `reconcile` / `dispatch` / `once` / `daemon` 的提交路径 |
 | SQLite（`PROOFMESH_ADAPTER_DB_PATH`，含单写入方 dispatch 锁文件） | 本机 | 写入类在线命令（`status` 为无锁只读） |
 

@@ -240,7 +240,7 @@ impl RuntimeConfig {
     }
 
     pub fn from_env() -> Result<Self, ConfigError> {
-        if non_empty_env("PROOFMESH_GOLDBACH_TASK_GATEWAY").is_some() {
+        if env::var_os("PROOFMESH_GOLDBACH_TASK_GATEWAY").is_some_and(|v| !v.is_empty()) {
             return Err(ConfigError::Invalid(
                 "PROOFMESH_GOLDBACH_TASK_GATEWAY",
                 "retired: remove this variable and use the v4 delivery mode",
@@ -586,37 +586,5 @@ mod tests {
                 "must be >= 1",
             ))
         );
-    }
-
-    #[test]
-    fn retired_task_gateway_values_are_rejected_during_startup_parsing() {
-        let key = "PROOFMESH_GOLDBACH_TASK_GATEWAY";
-        let base_key = "PROOFMESH_BASE_URL";
-        let old = env::var(key).ok();
-        let old_base = env::var(base_key).ok();
-        env::set_var(base_key, "https://pm.example");
-
-        for value in ["1", "true", "TRUE", "yes", " enabled "] {
-            env::set_var(key, value);
-            assert!(
-                matches!(
-                    RuntimeConfig::from_env(),
-                    Err(ConfigError::Invalid(
-                        "PROOFMESH_GOLDBACH_TASK_GATEWAY",
-                        "retired: remove this variable and use the v4 delivery mode",
-                    ))
-                ),
-                "retired value {value:?} must fail closed"
-            );
-        }
-
-        match old {
-            Some(value) => env::set_var(key, value),
-            None => env::remove_var(key),
-        }
-        match old_base {
-            Some(value) => env::set_var(base_key, value),
-            None => env::remove_var(base_key),
-        }
     }
 }

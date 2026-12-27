@@ -41,7 +41,6 @@ fn write_fake_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
 fn make_target(task_id: &str, content: &str, source_sha256: &str) -> DispatchTarget {
     DispatchTarget {
         binding: None,
-        allow_claim: false,
         previous_receipt_ids: BTreeSet::new(),
         submission_key: format!("submit:del-1:{task_id}"),
         task_id: task_id.to_string(),
@@ -469,7 +468,7 @@ printf '","gaps":[{"id":"L-big-cat","status":"open","points":2}]}\n'
 }
 
 #[tokio::test]
-async fn desk_claim_stages_only_its_lean_file_and_waits_for_acceptance() {
+async fn bound_desk_waits_for_lease_then_stages_only_its_lean_file() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     let repo = state.join("L-erdos-test");
@@ -484,13 +483,8 @@ async fn desk_claim_stages_only_its_lean_file_and_waits_for_acceptance() {
         temp.path(),
         "desk",
         r#"
+echo "$1" >> .git/cli-calls
 case "$1" in
-claim)
-    test "$2" = "L-erdos-test"
-    test "$3" = "--problem"
-    test "$4" = "erdos"
-    echo '{"problem":"erdos","handle":"team","gap":{"id":"L-erdos-test","file":"lean/Conjectures/Erdos/Test.lean"}}' > .git/goldbach-lease.json
-    ;;
 submit)
     test "$#" -eq 5
     test "$2" = "--model"
@@ -512,12 +506,29 @@ esac"#,
     let body = "theorem Conjectures.Erdos.Test : True := by trivial";
     let mut target = make_target("L-erdos-test", body, &sha256_hex(body.as_bytes()));
     target.binding = Some(("erdos".into(), "team".into()));
-    target.allow_claim = true;
+    assert_eq!(bridge.check_checkout(&target), Err("lease_mismatch"));
+    assert_eq!(
+        bridge.submit(&target).await,
+        SubmitOutcome::LocalPreconditionFailed {
+            reason: "lease_mismatch"
+        }
+    );
+    assert!(!repo.join(".git/cli-calls").exists());
+
+    fs::write(
+        repo.join(".git/goldbach-lease.json"),
+        r#"{"problem":"erdos","handle":"team","gap":{"id":"L-erdos-test","file":"lean/Conjectures/Erdos/Test.lean"}}"#,
+    ).unwrap();
+    assert_eq!(bridge.check_checkout(&target), Ok(()));
     assert_eq!(bridge.submit(&target).await, SubmitOutcome::OutcomeUnknown);
     assert!(matches!(
         bridge.query_status(&target).await,
         QueryStatusOutcome::Found { .. }
     ));
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/cli-calls")).unwrap(),
+        "submit\nstatus\n"
+    );
     target.binding = Some(("goldbach".into(), "team".into()));
     assert_eq!(
         bridge.query_status(&target).await,
@@ -895,7 +906,6 @@ esac"#,
             .unwrap();
     let proof = "theorem V4Stub : True := by trivial\n";
     let target = make_target("L-v4-stub", proof, &sha256_hex(proof.as_bytes()));
-    assert!(!target.allow_claim);
     assert!(matches!(
         bridge.submit(&target).await,
         SubmitOutcome::Accepted { ref receipt_id, .. } if receipt_id == "sub-v4-1"

@@ -242,7 +242,6 @@ impl AdapterRuntime {
             generation,
             target: DispatchTarget {
                 binding,
-                allow_claim: false,
                 previous_receipt_ids,
                 submission_key: sub.key.clone(),
                 task_id,
