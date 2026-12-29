@@ -39,7 +39,7 @@
 - `PROOFMESH_RUST_GOLDBACH_CLI` + `PROOFMESH_RUST_GOLDBACH_STATE_DIR`：必须均为绝对路径，且 CLI 规范化路径不得位于 `state_dir` 内。`sync` / `reconcile` / `dispatch` / `once` / `daemon` 强制要求。
 - `PROOFMESH_GOLDBACH_ACCOUNT`：多研究台模式（`PROOFMESH_GOLDBACH_DESKS` 非默认单台 `goldbach`）必填，用于绑定每题租约账号句柄；设置时禁止为空白。
 - `PROOFMESH_ADAPTER_MAX_LIST_PAGES`：Host 分页列表扫描最大页数上限（默认 `2000`，必须 `>= 1`），超限时 fail-loud 返回截断错误而非静默丢页。
-- `PROOFMESH_GOLDBACH_TASK_GATEWAY`：已退役。只要传入非空值，启动配置解析就显式拒绝，并提示迁移到 v4 delivery。该变量不能触发兼容分支，也不能被静默忽略。
+- `PROOFMESH_GOLDBACH_TASK_GATEWAY`：已退役。只要传入非空值（包括 `0`、`false`、纯空白和非 UTF-8 值），启动配置解析就显式拒绝，并提示迁移到 v4 delivery。该变量不能触发兼容分支，也不能被静默忽略。
 
 ---
 
@@ -48,7 +48,7 @@
 - 设置 `PROOFMESH_GOLDBACH_DESKS=goldbach,erdos` 让同步轮询多个研究台（逗号分隔的唯一小写 slug）。未设置时沿用单台 `goldbach` 配置。跨台出现相同题号会中止本轮同步。
 - 适配器统一使用 v4 delivery。同步通过 `catalogue-status`、主站题目详情与 ProofMesh Host 的 `/api/v4/projects/{project}/work` 建立或复用工单，发送前重新读取 delivery 与 work，并由 dispatch guard 绑定版本、租约、研究台和正文摘要。
 - 适配器不再调用 Host `/api/admin/goldbach`，也不再识别整题 TASK_GATEWAY 语义。旧环境变量 `PROOFMESH_GOLDBACH_TASK_GATEWAY` 只用于启动时拒绝并给出迁移提示。
-- 受控 `goldbach` CLI 继续负责 `catalogue-status`、`status --json` 和 `submit`。未挂载 checkout、租约不匹配或正文校验失败会延迟派发，不记录为远端确认缺失，不消耗派发尝试。
+- 受控 `goldbach` CLI 继续负责 `catalogue-status`、`status --json` 和 `submit`。适配器不会自动领取租约。多研究台须预先挂载与研究台、题号和账号匹配的租约。未挂载 checkout、租约不匹配或正文校验失败会延迟派发，不记录为远端确认缺失，不消耗派发尝试。
 - 首轮核查 `status` 中的研究台、v4 项目和在途状态。回滚前保留 checkout 与 SQLite 以便继续对账。
 
 ## 2. 网络、凭据、写入与重试边界（以及主仓最小缺口）

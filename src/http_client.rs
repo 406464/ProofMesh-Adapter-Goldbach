@@ -569,8 +569,6 @@ pub enum QueryStatusOutcome {
 pub struct DispatchTarget {
     /// Expected official lease desk and required gateway account handle.
     pub binding: Option<(String, String)>,
-    /// Whether `submit` may invoke `goldbach claim` before staging (`task_gateway` only).
-    pub allow_claim: bool,
     /// Prior reconciled receipt IDs for this track that must never satisfy recovery.
     pub previous_receipt_ids: BTreeSet<String>,
     pub submission_key: String,
@@ -1166,7 +1164,6 @@ pub struct GoldbachCliBridge {
     status_timeout: Duration,
     catalogue_timeout: Duration,
     strict_desk: bool,
-    require_git_checkout: bool,
 }
 
 impl GoldbachCliBridge {
@@ -1191,7 +1188,6 @@ impl GoldbachCliBridge {
             status_timeout: Duration::from_secs(30),
             catalogue_timeout: Duration::from_secs(120),
             strict_desk: false,
-            require_git_checkout: false,
         })
     }
 
@@ -1199,13 +1195,6 @@ impl GoldbachCliBridge {
     /// even when querying `"goldbach"` (always enabled in multi-desk deployments).
     pub fn with_strict_desk(mut self, strict: bool) -> Self {
         self.strict_desk = strict;
-        self
-    }
-
-    /// Require per-gap checkout directories to contain a real non-symlink `.git`
-    /// directory before `checkout_ready` returns true (`task_gateway` mode).
-    pub fn with_require_git_checkout(mut self, require: bool) -> Self {
-        self.require_git_checkout = require;
         self
     }
 
@@ -1240,14 +1229,6 @@ impl GoldbachCliBridge {
             return Err("invalid_checkout");
         }
         Ok(canon)
-    }
-
-    fn submission_checkout(&self, task_id: &str) -> Result<PathBuf, &'static str> {
-        let dir = self.resolve_checkout_dir(task_id)?;
-        if self.require_git_checkout && verified_git_dir(&dir).is_none() {
-            return Err("invalid_checkout");
-        }
-        Ok(dir)
     }
 
     fn run_cli_blocking(
@@ -1380,7 +1361,7 @@ impl GoldbachCliBridge {
 
         // Revalidate even after preflight. The mount and lease can change while
         // the runtime acquires its Host guard.
-        let dir = match self.submission_checkout(&target.task_id) {
+        let dir = match self.resolve_checkout_dir(&target.task_id) {
             Ok(dir) => dir,
             Err(reason) => return LocalPreconditionFailed { reason },
         };
@@ -1390,34 +1371,6 @@ impl GoldbachCliBridge {
             return LocalPreconditionFailed {
                 reason: "content_digest_mismatch",
             };
-        }
-        if target.allow_claim {
-            if let Some((problem, account)) = &target.binding {
-                if account.trim().is_empty() {
-                    return LocalPreconditionFailed {
-                        reason: "lease_mismatch",
-                    };
-                }
-                // Only the opt-in Planner gateway may claim. A missing mount,
-                // an existing lease or unrecognised checkout never triggers a claim.
-                if let Some(git) = verified_git_dir(&dir) {
-                    if git
-                        .join("goldbach-lease.json")
-                        .symlink_metadata()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                        && self
-                            .run_cli_blocking(
-                                &dir,
-                                &["claim", &target.task_id, "--problem", problem],
-                                self.submit_timeout,
-                                MAX_API_RESPONSE_BYTES,
-                            )
-                            .is_err()
-                    {
-                        return SubmitOutcome::OutcomeUnknown;
-                    }
-                }
-            }
         }
         if !matches_lease(&dir, target) {
             return LocalPreconditionFailed {
@@ -1907,12 +1860,12 @@ impl GoldbachCliBridge {
 
 impl GatewayBridge for GoldbachCliBridge {
     fn checkout_ready(&self, task_id: &str) -> bool {
-        self.submission_checkout(task_id).is_ok()
+        self.resolve_checkout_dir(task_id).is_ok()
     }
 
     fn check_checkout(&self, target: &DispatchTarget) -> Result<(), &'static str> {
-        let dir = self.submission_checkout(&target.task_id)?;
-        if !target.allow_claim && !matches_lease(&dir, target) {
+        let dir = self.resolve_checkout_dir(&target.task_id)?;
+        if !matches_lease(&dir, target) {
             return Err("lease_mismatch");
         }
         Ok(())
