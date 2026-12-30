@@ -5,6 +5,7 @@
 //! `create_new` lock files exist, so `SIGKILL`/OOM never leaves a stale lock.
 //! Zero connection to ProofMesh's main PostgreSQL database.
 
+mod settlement;
 use crate::goldbach_gap::PublicGap;
 use crate::goldbach_report::Roster;
 use crate::goldbach_sync::{Progress, Source};
@@ -534,8 +535,8 @@ impl CutoverStore {
         now: f64,
     ) -> Result<bool, rusqlite::Error> {
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO staged_passes(desk, receipt_key, task_id, data_json, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO staged_passes(desk, receipt_key, task_id, data_json, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(desk, receipt_key) DO NOTHING",
             params![desk, receipt_key, task_id, data_json, now],
         )?;
         Ok(inserted == 1)
@@ -760,19 +761,7 @@ impl CutoverStore {
                     idempotency_key, created_at, host_pushed_at
              FROM score_ledger_events ORDER BY created_at ASC, event_id ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ScoreLedgerEvent {
-                event_id: r.get(0)?,
-                source: r.get(1)?,
-                member_id: r.get(2)?,
-                subject: r.get(3)?,
-                points: r.get(4)?,
-                reversal_of: r.get(5)?,
-                idempotency_key: r.get(6)?,
-                created_at: r.get(7)?,
-                host_pushed_at: r.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map([], settlement::ledger_event)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -780,6 +769,7 @@ impl CutoverStore {
         Ok(out)
     }
 
+    // Append order keeps each reversal behind its parent even on clock skew or ties.
     pub fn unpushed_ledger_events(&self) -> Result<Vec<ScoreLedgerEvent>, StoreError> {
         let db = self.connect()?;
         if self.read_only && !table_exists(&db, "score_ledger_events")? {
@@ -789,22 +779,9 @@ impl CutoverStore {
             "SELECT event_id, source, member_id, subject, points, reversal_of,
                     idempotency_key, created_at, host_pushed_at
              FROM score_ledger_events
-             WHERE host_pushed_at IS NULL
-             ORDER BY created_at ASC, event_id ASC",
+             WHERE host_pushed_at IS NULL ORDER BY rowid",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ScoreLedgerEvent {
-                event_id: r.get(0)?,
-                source: r.get(1)?,
-                member_id: r.get(2)?,
-                subject: r.get(3)?,
-                points: r.get(4)?,
-                reversal_of: r.get(5)?,
-                idempotency_key: r.get(6)?,
-                created_at: r.get(7)?,
-                host_pushed_at: r.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map([], settlement::ledger_event)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
