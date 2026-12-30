@@ -71,6 +71,7 @@ impl AdapterRuntime {
         let cached = self.store.load_catalogue_cache()?;
         let mut scan = Scan {
             known_imported,
+            host_work: existing_work,
             ..Scan::default()
         };
         if let Some(cursor) = cursor {

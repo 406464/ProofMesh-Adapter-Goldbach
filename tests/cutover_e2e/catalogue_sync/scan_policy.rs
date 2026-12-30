@@ -235,4 +235,15 @@ async fn disabling_mirror_during_a_rate_limited_scan_cannot_resume_imports() {
     rt.sync_tick(&catalogue, 1050.).await.unwrap();
     assert_eq!(*calls.lock().unwrap(), ["L-open-a", "L-open-b", "L-open-a"]);
     assert_eq!(state.lock().unwrap().works.len(), 1);
+
+    // The local import history remains after the Host archives a mirror.
+    // It must neither re-create that item nor keep fetching its detail.
+    state.lock().unwrap().works.clear();
+    assert_eq!(
+        rt.sync_tick(&catalogue, 1400.).await.unwrap()["imported"],
+        0
+    );
+    assert_eq!(rt.sync_tick(&catalogue, 1420.).await.unwrap()["checked"], 0);
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    assert!(state.lock().unwrap().works.is_empty());
 }

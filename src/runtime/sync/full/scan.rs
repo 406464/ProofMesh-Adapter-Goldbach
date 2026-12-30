@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Scan {
+    // History prevents re-imports, but only a current Host item needs polling.
     pub(super) known_imported: BTreeSet<String>,
+    pub(super) host_work: BTreeSet<String>,
     pub(super) completed: Map<String, Value>,
     pub(super) cached_batch: Vec<CachedGap>,
     pub(super) imported: usize,
@@ -106,7 +108,7 @@ impl Scan {
         }
         record_block(&mut effective_metadata, block, catalogue_open);
         let listed = catalogue_open && block.is_none();
-        effective_metadata[HOST_WORK] = json!(known);
+        effective_metadata[HOST_WORK] = json!(self.host_work.contains(task_id));
         let can_import = listed
             && import_candidate
             && effective_points.unwrap_or(0) >= runtime.config.import_min_points;
