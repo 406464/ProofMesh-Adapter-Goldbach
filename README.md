@@ -105,6 +105,8 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 
 ### 在线运行时的边界：网络、凭据、写入、重试
 
+**自 ProofMesh #1494 起，默认停止将 Lean 目录镜像到研究台。** 形式化证明在 `/workbench` 协作，`/projects` 面向实验项目。适配器继续核对已有工单的在列状态并处理交付、回执与结算，不会自动向证明工作台建题。运行 `status` 可核对 `v4_static_mirror`。只有显式设置 `PROOFMESH_GOLDBACH_V4_STATIC_MIRROR=1` 才恢复旧导入行为。切换步骤及在途注意事项见[操作单](docs/CUTOVER_AND_ROLLBACK.md)。
+
 **出站目标与凭据**
 
 - ProofMesh Host（`PROOFMESH_BASE_URL`，`Authorization: Bearer $PROOFMESH_TOKEN`）：`/api/v4/projects` 系列读接口、`POST .../work`、`POST .../work/{work}/dispatch-guard` 与 `.../dispatch-guard/release`。可选的 `PROOFMESH_SETTLEMENT_SINK_URL` 必须与 `PROOFMESH_BASE_URL` 同源，否则配置校验直接拒绝。`PROOFMESH_GOLDBACH_TASK_GATEWAY` 已退役，设置任何非空值都会拒绝启动，并提示迁移到 v4 delivery。
@@ -122,7 +124,7 @@ cargo run --offline --locked --quiet -- preview < examples/event.json
 
 | 写入 | 去向 | 触发的命令 |
 | --- | --- | --- |
-| `POST /api/v4/projects/{project}/work` | ProofMesh Host | `sync` / `once` / `daemon`（导入新工单） |
+| `POST /api/v4/projects/{project}/work` | ProofMesh Host | `sync` / `once` / `daemon`（仅显式启用旧镜像时导入新工单） |
 | `POST .../work/{work}/dispatch-guard` 与 `.../dispatch-guard/release` | ProofMesh Host | `reconcile` / `dispatch` / `once` / `daemon` |
 | `POST $PROOFMESH_SETTLEMENT_SINK_URL` | ProofMesh Host（必须同源，可选） | `settle` / `once` / `daemon` |
 | `POST /api/internal/proofmesh/distributions` | Goldbach 主站 | `settle` / `once` / `daemon` |

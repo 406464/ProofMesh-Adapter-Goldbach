@@ -60,7 +60,9 @@ impl AdapterRuntime {
             .progress
             .full_cursor
             .as_ref()
-            .filter(|c| c.snapshot == snapshot);
+            // A saved prefix can include imports made before the operator
+            // switched to monitor-only. Refresh every row under the new policy.
+            .filter(|c| self.config.v4_static_mirror && c.snapshot == snapshot);
         let started_at = cursor.map_or(now, |c| c.started_at);
         let previous_history = self.store.load_catalogue_history()?;
         let merged =
