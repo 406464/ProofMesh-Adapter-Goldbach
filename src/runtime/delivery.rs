@@ -1,7 +1,7 @@
 //! Eligibility for a fresh gateway send, and identity checks for recovery.
 
 use super::{work_track_id, AdapterRuntime, RuntimeError};
-use crate::adapter::{DispatchGuardPhase, Submission};
+use crate::adapter::{DispatchBinding, DispatchGuardPhase, Submission};
 use crate::http_client::{DispatchTarget, TransportError};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -59,8 +59,8 @@ impl AdapterRuntime {
             before.updated_at_ms = ts;
             let current = self.adapter.submissions.get_mut(&before.key).unwrap();
             if current.dispatch_guard_id.is_some() {
-                // Sending was recorded before calling the bridge. Its explicit
-                // local failure is the proof that no submit actually started.
+                // Lock preparation failed during Acquiring or the bridge
+                // confirmed that no submit started after recording Sending.
                 current.dispatch_guard_phase = Some(DispatchGuardPhase::Acquiring);
                 current.last_error = before.last_error.clone();
                 self.adapter.persist(&self.writer, &self.config.db_path)?;
@@ -118,6 +118,23 @@ impl AdapterRuntime {
         Ok(current.then_some(work))
     }
 
+    // Never reconstruct an in-flight lease from today's catalogue or account.
+    // A legacy committed receipt can supply its desk for metadata-only queries.
+    fn recovery_binding(sub: &Submission) -> Option<DispatchBinding> {
+        if let Some(original) = &sub.dispatch_binding {
+            return Some(original.clone());
+        }
+        let receipt = sub.official_receipt.as_ref()?;
+        if receipt.desk.is_empty() {
+            return None;
+        }
+        Some(if sub.dispatch_account.is_some() {
+            DispatchBinding::Lease(receipt.desk.clone())
+        } else {
+            DispatchBinding::Single(receipt.desk.clone())
+        })
+    }
+
     pub(super) async fn build_dispatch_target(
         &self,
         key: &str,
@@ -168,6 +185,7 @@ impl AdapterRuntime {
         }
 
         let mut generation = None;
+        let binding;
         if matches!(usage, TargetUse::Submit) {
             if !allows_root(&detail)
                 || detail
@@ -201,6 +219,69 @@ impl AdapterRuntime {
                 return Ok(None);
             }
             generation = Some((epoch, manifest.to_owned()));
+
+            let problems = self.config.problems();
+            let cached = self.store.dispatch_problem(task_id)?;
+            if cached
+                .as_ref()
+                .is_some_and(|(problem, _)| !problems.contains(&problem.as_str()))
+            {
+                return Ok(None);
+            }
+            binding = if problems == ["goldbach"] {
+                None
+            } else {
+                let Some((problem, true)) = cached else {
+                    return Ok(None);
+                };
+                let Some(account) = self
+                    .config
+                    .goldbach_account
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                else {
+                    return Ok(None);
+                };
+                Some((problem, account.to_owned()))
+            };
+            // Sync writes the CLI problem slug, which can differ from the
+            // settlement desk alias in a single-desk deployment.
+            let problem = binding
+                .as_ref()
+                .map_or("goldbach", |(desk, _)| desk.as_str());
+            // A retry cannot move to another problem, even when the Host
+            // omits it or the catalogue and checkout have since changed.
+            let same_problem = match &sub.dispatch_binding {
+                Some(DispatchBinding::Lease(saved)) => saved == problem,
+                Some(DispatchBinding::Single(saved)) => {
+                    problem == "goldbach" && saved == &self.config.desk
+                }
+                None => sub.dispatch_account.is_none(),
+            };
+            if !same_problem || work["spec"].get("problem").is_some_and(|p| p != problem) {
+                return Ok(None);
+            }
+        } else {
+            binding = match Self::recovery_binding(sub) {
+                Some(DispatchBinding::Single(desk))
+                    if desk == self.config.desk && sub.dispatch_account.is_none() =>
+                {
+                    None
+                }
+                Some(DispatchBinding::Lease(desk)) if !desk.is_empty() => {
+                    let Some(account) = sub
+                        .dispatch_account
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty())
+                    else {
+                        return Ok(None);
+                    };
+                    Some((desk, account.to_owned()))
+                }
+                _ => return Ok(None),
+            };
         }
 
         let task_id = task_id.to_string();
@@ -213,34 +294,6 @@ impl AdapterRuntime {
             .as_str()
             .unwrap_or("proofmesh-v4")
             .to_string();
-        let mut binding = None;
-        if self.config.problems() != ["goldbach"] {
-            let cache = self.store.load_catalogue_cache()?;
-            let Some(entry) = cache.get(&task_id) else {
-                return Ok(None);
-            };
-            if matches!(usage, TargetUse::Submit)
-                && (!entry.listed || !self.config.problems().contains(&entry.problem.as_str()))
-            {
-                return Ok(None);
-            }
-            let account = match usage {
-                TargetUse::Submit => self.config.goldbach_account.clone(),
-                TargetUse::Reconcile => sub
-                    .dispatch_account
-                    .clone()
-                    .or_else(|| self.config.goldbach_account.clone()),
-            };
-            let Some(account) = account
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-            else {
-                return Ok(None);
-            };
-            binding = Some((entry.problem.clone(), account));
-        }
         let desk = binding.as_ref().map_or(&self.config.desk, |(desk, _)| desk);
         let previous_receipt_ids =
             self.adapter

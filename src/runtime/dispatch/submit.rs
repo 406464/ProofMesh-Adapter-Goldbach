@@ -1,5 +1,5 @@
-use super::{AdapterRuntime, DispatchProgress, RuntimeError, TargetUse};
-use crate::adapter::{Effect, GatewayFact, SubmissionStatus};
+use super::{AdapterRuntime, DispatchProgress, Receipt, RuntimeError, TargetUse};
+use crate::adapter::{DispatchBinding, Effect, GatewayFact, SubmissionStatus};
 use crate::http_client::{DispatchGuardRequest, GatewayBridge, SubmitOutcome};
 use std::collections::BTreeSet;
 
@@ -76,17 +76,18 @@ impl AdapterRuntime {
                     continue;
                 }
             };
-            if let Some((_, ref account)) = target.binding {
-                if !account.trim().is_empty() {
-                    self.adapter
-                        .submissions
-                        .get_mut(&key)
-                        .unwrap()
-                        .dispatch_account = Some(account.trim().to_string());
+            let durable = self.adapter.submissions.get_mut(&key).unwrap();
+            durable.dispatch_binding = Some(match &target.binding {
+                Some((desk, account)) => {
+                    durable.dispatch_account = Some(account.clone());
+                    DispatchBinding::Lease(desk.clone())
                 }
-            }
+                None => {
+                    durable.dispatch_account = None;
+                    DispatchBinding::Single(self.config.desk.clone())
+                }
+            });
             if let Some(ref gid) = guard_id {
-                let durable = self.adapter.submissions.get_mut(&key).unwrap();
                 durable.dispatch_guard_id = Some(gid.clone());
                 durable.dispatch_guard_work_id = Some(target.task_id.clone());
                 durable.dispatch_guard_project_id = Some(self.config.project_id.clone());
@@ -102,7 +103,9 @@ impl AdapterRuntime {
             // Bind the durable attempt to the same Host generation / task state.
             // No gateway call has begun, so a failed check is safe to roll back.
             let checked = self.build_dispatch_target(&key, TargetUse::Submit).await;
-            if !matches!(&checked, Ok(Some(current)) if current == &candidate) {
+            if !matches!(&checked, Ok(Some(current)) if current == &candidate)
+                || bridge.check_checkout(&target).is_err()
+            {
                 self.adapter.submissions.insert(key, before);
                 self.adapter.persist(&self.writer, &self.config.db_path)?;
                 checked?;
@@ -152,6 +155,18 @@ impl AdapterRuntime {
                 progress.deferred += 1;
                 continue;
             }
+            // Lock preparation cannot launch a worker. Stay in Acquiring so
+            // even a lost release response restores the unsent attempt budget.
+            let lock = match self.prepare_sender(&key) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    eprintln!("goldbach-adapter could not prepare submit lock for {key}: {err}");
+                    self.rollback_unsent_dispatch(before, Some("submit_lock_failed"), ts)
+                        .await?;
+                    progress.deferred += 1;
+                    continue;
+                }
+            };
             // Only mark the attempt as Sending after every final Host check has
             // passed, immediately before the irreversible gateway call. Until
             // this checkpoint, recovery must treat the attempt as Acquiring so
@@ -164,7 +179,11 @@ impl AdapterRuntime {
                     .dispatch_guard_phase = Some(crate::adapter::DispatchGuardPhase::Sending);
                 self.adapter.persist(&self.writer, &self.config.db_path)?;
             }
-            match bridge.submit(&target).await {
+            let mut outcome = bridge.submit_with_lock(&target, lock).await;
+            if self.sender_active(&key)? {
+                outcome = SubmitOutcome::OutcomeUnknown;
+            }
+            match outcome {
                 SubmitOutcome::LocalPreconditionFailed { reason } => {
                     self.rollback_unsent_dispatch(before, Some(reason), ts)
                         .await?;
@@ -177,19 +196,24 @@ impl AdapterRuntime {
                     version,
                     total_points,
                 } => {
-                    let prior = self.adapter.clone();
-                    let committed = self.persist_reconciled_with_staged_pass(
-                        &target,
-                        (receipt_id, source_sha256),
-                        run_id,
-                        version
-                            .or_else(|| (target.merge_version > 0).then_some(target.merge_version)),
-                        total_points,
-                        ts,
-                    );
-                    if let Err(error) = committed {
-                        self.adapter = prior;
-                        return Err(error);
+                    if !self
+                        .commit_receipt(
+                            &target,
+                            Receipt {
+                                receipt_id,
+                                source_sha256,
+                                run_id,
+                                version: version.or_else(|| {
+                                    (target.merge_version > 0).then_some(target.merge_version)
+                                }),
+                                total_points,
+                            },
+                            ts,
+                            progress,
+                        )
+                        .await?
+                    {
+                        continue;
                     }
                     if let Err(err) = self
                         .release_submission_guard(&key, &target.task_id, ts)
@@ -198,8 +222,7 @@ impl AdapterRuntime {
                         eprintln!(
                             "goldbach-adapter failed to release guard after submit Accepted for {key}: {err}"
                         );
-                        progress.release_errors += 1;
-                        progress.first_release_err.get_or_insert(err);
+                        progress.release_error(err)?;
                     }
                     progress.sent += 1;
                 }
@@ -225,8 +248,7 @@ impl AdapterRuntime {
                         eprintln!(
                             "goldbach-adapter failed to release guard after submit ConfirmedAbsent for {key}: {err}"
                         );
-                        progress.release_errors += 1;
-                        progress.first_release_err.get_or_insert(err);
+                        progress.release_error(err)?;
                     }
                     progress.deferred += 1;
                 }
