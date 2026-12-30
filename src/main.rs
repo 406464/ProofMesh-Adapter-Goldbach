@@ -27,6 +27,15 @@ fn require_cli_bridge(config: &RuntimeConfig) -> Result<GoldbachCliBridge, Strin
 
 fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
     let config = RuntimeConfig::from_env().map_err(|e| e.to_string())?;
+    if command == "settle" && extra_args.first().is_some_and(|s| s == "--bind-legacy") {
+        let [_, origin, project] = extra_args else {
+            return Err("expected settle --bind-legacy <origin> <project>".into());
+        };
+        AdapterRuntime::bind_legacy_settlements(&config, origin, project)
+            .map_err(|e| e.to_string())?;
+        println!("{}", serde_json::json!({"state": "bound"}));
+        return Ok(());
+    }
     if command == "status" {
         let summary = AdapterRuntime::status_readonly(&config).map_err(|e| e.to_string())?;
         println!(
@@ -72,6 +81,32 @@ fn run_async(command: &str, extra_args: &[String]) -> Result<(), String> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            }
+            "approve-roster" => {
+                let (batch, bindings) = extra_args.split_first().ok_or(
+                    "approve-roster expects desk:receipt_key and one or more member_id:uid pairs",
+                )?;
+                let (desk, receipt) = batch
+                    .split_once(':')
+                    .filter(|(d, r)| !d.is_empty() && !r.is_empty())
+                    .ok_or("approve-roster expects desk:receipt_key")?;
+                let members = bindings
+                    .iter()
+                    .map(|binding| {
+                        let (member, uid) =
+                            binding.rsplit_once(':').ok_or("expected member_id:uid")?;
+                        let uid = uid.parse::<u64>().map_err(|_| "invalid GitHub uid")?;
+                        Ok::<_, &str>((member.to_owned(), uid))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                runtime
+                    .approve_roster(desk, receipt, &members, now_secs())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::json!({"state": "frozen", "members": members.len()})
                 );
             }
             "settle" => {
@@ -234,7 +269,7 @@ fn main() -> ExitCode {
         }
         Some(
             cmd @ ("status" | "sync" | "ingest" | "dispatch" | "reconcile" | "settle"
-            | "congestion" | "breaker" | "once" | "daemon"),
+            | "approve-roster" | "congestion" | "breaker" | "once" | "daemon"),
         ) => match run_async(cmd, &args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -244,7 +279,7 @@ fn main() -> ExitCode {
         },
         Some("--help" | "-h") => {
             println!(
-                "Usage: pm-goldbach-adapter [preview|replay|status|sync|ingest|dispatch|reconcile|settle [--recheck desk:receipt]|congestion|breaker|once|daemon]"
+                "Usage: pm-goldbach-adapter [preview|replay|status|sync|ingest|dispatch|reconcile|approve-roster desk:receipt member_id:uid...|settle [--recheck desk:receipt|--bind-legacy origin project]|congestion|breaker|once|daemon]"
             );
             ExitCode::SUCCESS
         }

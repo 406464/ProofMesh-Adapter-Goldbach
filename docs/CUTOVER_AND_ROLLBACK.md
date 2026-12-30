@@ -34,11 +34,12 @@
 - `GOLDBACH_SITE` + `GOLDBACH_TOKEN`（可选）：`GOLDBACH_SITE` 默认 `https://www.goldbach.tech`（同样执行根路径 Origin 校验）；`GOLDBACH_TOKEN` 仅发往 `GOLDBACH_SITE` 的题目读取端点。
 - `PROOFMESH_REPORT_SECRET` + `PROOFMESH_REPORT_SIGNER_UID`：仅用于对 `POST /api/internal/proofmesh/distributions` 计算 `X-PM-Uid` / `X-PM-Time` / `X-PM-Signature` HMAC-SHA256；任一缺失时，`settle` 返回 `{"state":"parked","reason":"missing_report_secret_or_signer_uid"}`，不发未签名请求。
 - `PROOFMESH_PROJECT_ID` / `PROOFMESH_BENCH_ID` / `PROOFMESH_MANIFEST_VERSION` / `PROOFMESH_WORK_KIND`：映射 `/api/v4/projects/{project}/work` 的 `NewWork` 契约字段。
-- `PROOFMESH_SETTLEMENT_SINK_URL`（可选）：ProofMesh Host 公开积分回流接口完整 URL（允许非根路径，仍强制 HTTPS 或字面回环并禁止凭据/query/fragment，且**必须与 `PROOFMESH_BASE_URL` 同源**，否则配置校验与发送前校验均拒绝；见第 2 节最小缺口说明）。
+- 可选的 `PROOFMESH_SETTLEMENT_SINK_URL` 指向同源 Host 结算接口。v4 路径须与当前项目一致，不能携带凭据、查询参数或片段。
+- 可选的 `PROOFMESH_SETTLEMENT_TOKEN` 仅用于当前项目的名册读取和记账。启用时须同时配置当前项目的 v4 结算地址。变量未设置时沿用 `PROOFMESH_TOKEN`。空值、含空白或非 ASCII 字符的值会导致配置校验失败。鉴权失败后不会切换身份重试。
 - `PROOFMESH_RUST_GOLDBACH_CLI` + `PROOFMESH_RUST_GOLDBACH_STATE_DIR`：必须均为绝对路径，且 CLI 规范化路径不得位于 `state_dir` 内。`sync` / `reconcile` / `dispatch` / `once` / `daemon` 强制要求。
 - `PROOFMESH_GOLDBACH_ACCOUNT`：多研究台模式（`PROOFMESH_GOLDBACH_DESKS` 非默认单台 `goldbach`）必填，用于绑定每题租约账号句柄；设置时禁止为空白。
 - `PROOFMESH_ADAPTER_MAX_LIST_PAGES`：Host 分页列表扫描最大页数上限（默认 `2000`，必须 `>= 1`），超限时 fail-loud 返回截断错误而非静默丢页。
-- `PROOFMESH_GOLDBACH_TASK_GATEWAY`：已退役。只要传入非空值，启动配置解析就显式拒绝，并提示迁移到 v4 delivery。该变量不能触发兼容分支，也不能被静默忽略。
+- `PROOFMESH_GOLDBACH_TASK_GATEWAY`：已退役。只要传入非空值（包括 `0`、`false`、纯空白和非 UTF-8 值），启动配置解析就显式拒绝，并提示迁移到 v4 delivery。该变量不能触发兼容分支，也不能被静默忽略。
 
 ---
 
@@ -47,7 +48,7 @@
 - 设置 `PROOFMESH_GOLDBACH_DESKS=goldbach,erdos` 让同步轮询多个研究台（逗号分隔的唯一小写 slug）。未设置时沿用单台 `goldbach` 配置。跨台出现相同题号会中止本轮同步。
 - 适配器统一使用 v4 delivery。同步通过 `catalogue-status`、主站题目详情与 ProofMesh Host 的 `/api/v4/projects/{project}/work` 建立或复用工单，发送前重新读取 delivery 与 work，并由 dispatch guard 绑定版本、租约、研究台和正文摘要。
 - 适配器不再调用 Host `/api/admin/goldbach`，也不再识别整题 TASK_GATEWAY 语义。旧环境变量 `PROOFMESH_GOLDBACH_TASK_GATEWAY` 只用于启动时拒绝并给出迁移提示。
-- 受控 `goldbach` CLI 继续负责 `catalogue-status`、`status --json` 和 `submit`。未挂载 checkout、租约不匹配或正文校验失败会延迟派发，不记录为远端确认缺失，不消耗派发尝试。
+- 受控 `goldbach` CLI 继续负责 `catalogue-status`、`status --json` 和 `submit`。适配器不会自动领取租约。多研究台须预先挂载与研究台、题号和账号匹配的租约。未挂载 checkout、租约不匹配或正文校验失败会延迟派发，不记录为远端确认缺失，不消耗派发尝试。
 - 首轮核查 `status` 中的研究台、v4 项目和在途状态。回滚前保留 checkout 与 SQLite 以便继续对账。
 
 ## 2. 网络、凭据、写入与重试边界（以及主仓最小缺口）
@@ -63,8 +64,19 @@
 | `ingest` / `congestion` / `breaker` | 只读 `GET`（Host；题目校验时含主站 `GET`） | 写入本地 SQLite（`ingest` 持 `.dispatch-lock`） | 无 |
 | `sync` | 受控 CLI `catalogue-status` + 主站 `GET` + Host `GET`/`POST` | 更新本地 SQLite 目录缓存与同步检查点 | `POST /api/v4/projects/{project}/work` |
 | `reconcile` / `dispatch`（同一实现） | Host `GET`/`POST` + 受控 CLI `status`/`submit` + 主站 `GET` | 写入本地 SQLite（持 `.dispatch-lock`）及按模式暂存每题 checkout 文件 | Host `POST .../dispatch-guard` & `.../release` + CLI `submit` |
+| `approve-roster` | Host 名册 `GET` | 持写锁冻结指定回执的均分份额、分配请求和 UID 映射 | 无 |
 | `settle` | 主站签名 `POST` + 可选 Host 同源 `POST` | 更新本地 SQLite `staged_passes` 与 append-only `score_ledger_events` | `POST /api/internal/proofmesh/distributions` + 可选 `POST $PROOFMESH_SETTLEMENT_SINK_URL` |
 | `once` / `daemon` | 依次执行 `sync` → `ingest` → `reconcile` → `settle` → `congestion` → `breaker` | 同上 | 同上（`daemon` 按 `PROOFMESH_ADAPTER_DAEMON_INTERVAL_SECS` 循环，默认 15s） |
+
+### 空份额回执补录
+
+没有正余额时，派发进程在持锁期间向 Host 获取一次最新名册，供本轮所有均分回执使用。只有读取失败才回退到缓存。Host 成功返回空名册时，本轮均分回执留待人工核准。
+
+捕获回执时若既无正余额也无名册，`status` 的 `pending_roster_approvals` 会计入该批次。已有数据库中的空份额回执也能识别。正常结算和 `settle --recheck` 都会跳过待补记录，不消耗尝试次数。缺少运行号、版本或分值的回执要先通过 `reconcile` 恢复元数据。
+
+1. 在 `status` 的 `pending_roster_batches` 中查看研究台、回执和捕获时间，核对历史记录。确认当时应按名册均分，并核准**全部**历史成员及其 GitHub 数字 UID。若无法确认完整名单，请保留待补状态。
+2. 以合成批次为例，执行 `pm-goldbach-adapter approve-roster D1:R-demo alice:101 bob:102`。命令只用实时 Host 名册核对指定绑定及获取登录名。请求失败、绑定不符或重复时不冻结。不会纳入未指定的成员，也不会使用后来入账的余额。
+3. 返回 `state=frozen` 时，份额、分配请求和 UID 映射已一次性写入本地，尚未发送。重复授权会被拒绝。下次 `settle` 或守护进程结算时发送该请求，重启、重试和冲销均沿用冻结内容。若命令异常退出，先检查 `status` 及该批次的冻结状态。
 
 ### 已存在的 ProofMesh Host 契约（零主库直连）
 - `GET /api/v4/projects/{project}`：检查项目存在性与可见性。
@@ -72,6 +84,7 @@
 - `GET /api/v4/projects/{project}/work?limit=50&after=...`：分页列出已有工单，保障导入幂等与拥塞/熔断扫描。
 - `POST /api/v4/projects/{project}/work`：按 `pm_domain::projects::NewWork` 契约创建经 `public_gap()` 规范化校验的 Goldbach 证明工单。
 - `GET /api/v4/projects/{project}/deliveries?limit=50&after=...` 返回包含旧版本的列表。只有项目一致、`is_current=true`、已复核接受的交付才可作为新候选。
+- `breaker` 统计同一项目、同一工单历次 `needs_revision` 中 `review_failure_class` 精确为 `STATEMENT_FALSE` 的交付。支持此字段的 Host 复核时可将 `note` 写成 `STATEMENT_FALSE` 或以 `STATEMENT_FALSE:` 开头并附说明。旧版 Host 缺少该字段时，退回原因按未知处理，不计入阈值，也不逐条读取详情。先升级 Host，再用合成交付验证第 10 次明确反例触发告警、普通退回不触发。默认 `PROOFMESH_BREAKER_AUTO_PAUSE=false`，只告警。
 - `GET /api/v4/projects/{project}/work/{work}` 提供当前工单和锁定的研究台清单。核对项目、工单、`work_version`、`delivery_id`、`ACCEPTED` 状态及配置的研究台和工单类型。适配器导入的根工单以 `spec.task_id == work_id` 绑定外部题目。缺少绑定的历史工单暂停发送，需人工核实来源。
 - `GET /api/v4/projects/{project}/deliveries/{delivery}` 提供指定版本的详情。核对交付标识、工单、版本、复核结果、证据等级和内容摘要。按原始正文 UTF-8 字节重算 SHA-256，结果须同时匹配交付摘要和本地提交意图。
 - `POST /api/v4/projects/{project}/work/{work}/dispatch-guard` 与 `POST /api/v4/projects/{project}/work/{work}/dispatch-guard/release`：v4 模式发送前原子锁定工单/交付代次并在结果落盘后幂等释放（详见第 5 节）。
@@ -88,14 +101,37 @@
 ### 传输上限、429 与重试边界
 - **HTTP 客户端通用上限**：连接超时 10s、单请求超时 30s、禁用重定向（`Policy::none()`）、禁用传输层自动重试（`retry::never()`，绝不盲目重发 POST）；所有响应先流式计数再解析 JSON，错误消息不回显响应体或凭据。
 - **`sync` 路径**：主站 HTTP 429 或 CLI stderr 429 提示会按 `Retry-After`（截断至 `[1, 3600]` 秒，默认 60s）写入 `sync_checkpoints` 并返回 `deferred`，到期后再试；单题详情读取的非 429 错误计入 `fetch_errors` 并继续扫描其余题目，而 Host `get_project`/`list_work`/`create_work` 或目录读取非 429 失败直接返回本轮错误。
+- **优先同步**每轮最多读取 32 条详情，按研究台轮流取题。检查点的 `priority_cursor` 保存各台上次尝试的题号和最近一次处理的研究台。全量刷新保留游标，重启后从下一条在列题号继续，到末尾后回到开头。旧检查点没有游标时从头开始。遇到 429 时保留此前的进度，限流的题目留待重试。其他读取失败的题目在轮转一周后重试。
 - **`reconcile` / `dispatch` 路径**：未知结果（网络超时、CLI 非零退出、输出解析异常、在 `Sending` 阶段崩溃）绝不自动重试，必须先经 `status --json` 对账；仅收到权威 `NotFound` 或明确 `ConfirmedAbsent` 时才允许按状态机退避重试。
-- **`settle` 路径**：`POST /api/internal/proofmesh/distributions` 遇 429 时设置 `rate_limited: true` 并中止本轮上报，**不增加 `report_attempts` 且不等待 `Retry-After`**（下次 `settle` 或 `daemon` 周期默认 15s 再试）；其它网络/HTTP 错误会递增 `report_attempts`（达到 `MAX_REPORT_ATTEMPTS = 10` 后标记 `report_stuck = true`）并继续处理后续批次；`POST $PROOFMESH_SETTLEMENT_SINK_URL` 遇错立即中止本轮推送并保留 `host_pushed_at` 为空，下轮按 `idempotency_key` 幂等补推。
+- `settle` 向研究台上报时，429 会设置 `rate_limited` 并结束本轮上报，不消耗尝试次数。其他通信错误累计到 `MAX_REPORT_ATTEMPTS = 10` 后标记为 `report_stuck`。向 Host 投递的失败另计入 `host_push_errors`。400、409、422 以及带有 `{"error":"settlement_member_not_in_project"}` 的 403 会保留该事件待核对，继续投递独立事件。冲销须等待原入账的 Host 回执写入 SQLite，更正入账（`:g2`、`:g3` 等）须等待上一代冲销的回执写入 SQLite，跨页和重启后仍按此顺序投递。401、其他 403、其余错误和不匹配的回执会暂停本轮投递。下轮使用原幂等键补推。
 - **`daemon` 路径**：单个子 tick 返回错误仅记 stderr 日志并在下一个周期继续调度，不在原地重试，也不导致进程退出。
 
-### 主仓公开 API 最小缺口（Cutover-2B `#1017` 摘除主仓账本写路径前需补齐）
-- 当前适配器侧通过可选 `PROOFMESH_SETTLEMENT_SINK_URL` 预留了向 Host 回流 `internal_score_events` 的幂等写入接口（Host 侧清理与契约追踪见 `ProofMesh-org/ProofMesh#1165`）。
-- 最小补充契约建议在 `ProofMesh` 提单新增幂等接口 `POST /api/v4/projects/{project}/settlements`（受独立服务 Bearer Token 鉴权），接收 `{event_id, source, member_id, subject, points, reversal_of, idempotency_key, created_at}` 并按 `idempotency_key` 幂等落库（兼容 `problem_pass` 与 `reversal` 事件）。
-- 本适配器已在本地 SQLite `score_ledger_events.host_pushed_at` 精确跟踪每笔已回流/待回流事件，2xx 确认前绝不丢弃。
+### Host 项目名册与积分回流
+
+[Host v4](https://github.com/ProofMesh-org/ProofMesh/blob/5644156e8738169135319bbaf0f9a7892386457a/rust/crates/pm-router/src/routes/projects.rs#L497-L507) 对名册和结算分别检查管理员读写权限。派发保护要求当前项目负责人。使用双凭据时，常规项目操作继续使用负责人身份。单独的结算凭据只随 `GET /api/v4/projects/{project}/roster` 和 `POST /api/v4/projects/{project}/settlements` 发送。它不会传给研究台或 CLI 子进程。该限制在适配器侧生效，Host 管理员凭据本身仍是高权限凭据。
+
+1. 上线前核对 Host、项目、专用 SQLite 文件及写入者代次。确认负责人可以操作派发保护，核对名册中的成员绑定。名册读取失败时可能使用已有缓存，不能只凭缓存数量判断鉴权成功。
+2. 将 `PROOFMESH_SETTLEMENT_SINK_URL` 设为 Host 同源的 `/api/v4/projects/{project}/settlements` 完整地址。需要分离身份时由密钥管理注入 `PROOFMESH_SETTLEMENT_TOKEN`。既有同源自定义接收端可继续使用原单凭据模式和原应答格式。自建 v4 接收端须先升级为 [Host 回执格式](https://github.com/ProofMesh-org/ProofMesh/blob/5644156e8738169135319bbaf0f9a7892386457a/rust/crates/pm-data/src/repo/projects/settlement.rs#L128-L176)。
+3. v4 回流只在 HTTP 200 且 `event_id`、`idempotency_key` 与实际发出的值匹配、`deduplicated` 为布尔值时写入 `host_pushed_at`。首次写入和相同事件重放均可确认。单独的 `{"ok":true}` 或 HTTP 202 会保留待推事件。观察 `host_push_errors`、`host_events_pushed` 与 `status` 的 `unpushed_ledger_events`。签名配置缺失时仍可补推本地已有流水。
+4. 如需暂停回流，先停止写入进程并同时移除两项结算配置，保留原 SQLite 和幂等键。恢复前按原项目核对待推事件。已有 `host_pushed_at` 的历史记录需人工核对，升级不会自动重发。
+
+### 升级已有结算库
+
+首次启动时，适配器将 Host 源（协议、主机、端口）和项目 ID 写入 SQLite 的 `settlement_target`，即使未配置回流地址也会绑定。来源或项目不符时写入进程拒绝启动。请恢复原配置，或给新项目使用独立数据库。更换令牌不影响绑定。
+
+旧库只要存在 `staged_passes` 或 `score_ledger_events` 记录，就需要显式确认归属。停服并备份数据库，按历史部署记录核实原 Host 和项目，再设置对应的 `PROOFMESH_BASE_URL`、`PROOFMESH_PROJECT_ID` 和 `PROOFMESH_ADAPTER_DB_PATH`。以原 Host 为 `https://host.example`、项目为 `goldbach` 为例，执行以下命令。
+
+```sh
+pm-goldbach-adapter settle --bind-legacy https://host.example goldbach
+```
+
+参数须与配置匹配，源地址使用规范形式，不带末尾斜线。该命令仅写本地绑定并迁移回执，不发请求，也不能改绑。确认 `status` 后再运行 `settle`。归属不明或混有多个来源时，先人工核对，禁止直接绑定。回滚前须保留升级前备份，旧版不识别按题桌分区的回执表。
+
+回执按 `(desk, receipt_id)` 去重。迁移会从检查点中已对账的提交补建缺失的回执索引。仅当旧回执唯一对应一个已暂存批次且工单标识匹配时，才会补全题桌，其余旧 ID 保持跨桌保留。如果旧库已绑定但缺少回执索引，可使用相同的源和项目再次运行上述命令，然后运行 `reconcile` 补齐结算元数据。
+
+若暂存批次已存在，只有原工单与既有索引能确认同一提交时才可重放。缺少归属证据或归属冲突时，适配器会回滚本次对账并保留原批次。请核对原始提交记录，勿删除暂存批次。
+
+SQLite 仍保存完整代次键和主题。向 Host 投递时，`idempotency_key` 和 `subject` 各自超过 256 字节才会编码为 `sha256:` 加原字段完整 UTF-8 字节的 SHA-256 小写十六进制摘要。人工对账也须使用相同的线上值。
 
 ---
 
@@ -103,7 +139,7 @@
 
 1. 确认 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` 与 `python3 tools/contract_dump.py --check` 全部通过。
 2. 确认待切换的 `PROOFMESH_ADAPTER_DB_PATH` 所在磁盘具备持久存储与定期 SQLite 一致性备份能力。
-3. 核对凭证严格隔离：`PROOFMESH_TOKEN`、`PROOFMESH_REPORT_SECRET`、`GOLDBACH_TOKEN` 各自独立，确认日志与 `status` 输出不包含明文凭据。
+3. 核对 `PROOFMESH_TOKEN`、可选的 `PROOFMESH_SETTLEMENT_TOKEN`、`PROOFMESH_REPORT_SECRET` 和 `GOLDBACH_TOKEN` 的使用范围，确认日志与 `status` 输出不包含明文凭据。
 4. 在计划停服窗口内停止主仓内置 Goldbach 同步/上传/报备循环（确保新旧写入方绝不同时运行）。
 5. 对主仓现有 `goldbach_outbox`、`problem_pass_staging`、`internal_score_events` 与 `github_members` 导出只读快照备份。
 
@@ -131,6 +167,9 @@
 - 将 `Dispatching`、唯一 UUIDv4 `guard_id` 与阶段 `Acquiring`（含原状态/尝试次数/退避时刻）先写入 SQLite，再复核目标并调用 Host 的 `POST /api/v4/projects/{project}/work/{work}/dispatch-guard`。请求绑定 delivery、work version、lease epoch、manifest version、`work.kind`、bench 与正文 SHA-256。只有 Host 返回相同 `guard_id` 且 `active: true`，且获取后的二次 Host 复核仍完全匹配时，才持久化阶段 `Sending` 并允许调用 Gateway；Host 必须在创建 guard 的同一原子操作中核验当前工单/交付/研究台仍启用且所有绑定字段相同。若在进入 `Sending` 前获取失败、二次复核失配或进程崩溃，恢复时仅幂等调用 `/dispatch-guard/release` 并回滚至原状态与尝试预算，不消耗尝试次数。
 - guard 覆盖整个 Gateway 调用。已知发送结果先持久化到 adapter SQLite，再调用 `/dispatch-guard/release`。释放请求须按 `guard_id` 幂等；Host 对已释放 guard 保留 tombstone，避免重放或乱序释放重新激活。
 - 一旦进入 `Sending` 后发生 `OutcomeUnknown`、进程崩溃或查询不可用，必须保留 guard 并转为/保持 `UNCERTAIN_AWAITING_QUERY`，不得仅凭超时释放或再次提交。恢复后按原提交身份查询 Gateway：`Found` 或权威 `NotFound` 的结果先落盘，再重试释放；查询仍不可用时继续保留 guard。若 release 失败，adapter 保留持久 guard ID，下轮只重试 release，不能重复 submit。
+- Unix 上，`submit` 子进程继承数据库同目录下的文件锁（`.pm-send-<数据库规范路径与 guard_id 的短摘要>.lock`）。即使 adapter 被杀，恢复进程也会等待该锁释放，随后重新查询。请保留锁文件，确保 CLI 包装脚本向实际发送进程传递继承的文件描述符。
+- 获取 guard 前，adapter 将研究台、绑定模式和账号写入 SQLite。恢复时按原绑定核对 checkout 租约。重试前会核对原研究台、目录和 checkout 租约，发现已停用的研究台时暂停派发。若旧版在途记录缺少可确认的研究台，保留 guard 并暂停该条对账。升级前请尽量先完成旧版在途对账。
+- 遇到 `ReceiptConflict` 时保留该条 guard，只查询、不重发。核对原始回执归属后再对账。其余工单和元数据补录继续执行，本轮结束时返回冲突错误。
 - 同一 adapter DB 的 dispatch/reconcile tick 由旁路 SQLite `BEGIN IMMEDIATE` 独占锁串行化；竞争实例快速失败。获得锁后重新读取 Adapter 状态，防止等待中的旧实例覆盖或恢复另一实例的在途 guard。锁随进程崩溃由 SQLite 释放。
 - 部署依赖 Host 提供并启用上述 acquire/release 端点、原子绑定校验、项目 owner 授权以及幂等 release/tombstone 语义。Host 未部署该协议、端点拒绝或响应格式不匹配时，adapter fail closed，不会调用 Gateway；不要切换流量。
 - 发生超时或结果不明时，重启后按原项目、工单、交付、版本和摘要查询已发请求。即使工单已换版，仍应能找回原回执。对账查询不能直接触发重发。

@@ -1,6 +1,7 @@
 {
   "cli": {
     "advertised": [
+      "approve-roster",
       "breaker",
       "congestion",
       "daemon",
@@ -15,6 +16,7 @@
       "sync"
     ],
     "dispatched": [
+      "approve-roster",
       "breaker",
       "congestion",
       "daemon",
@@ -53,94 +55,97 @@
   },
   "env": {
     "GOLDBACH_SITE": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "GOLDBACH_TOKEN": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_ADAPTER_DAEMON_INTERVAL_SECS": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_ADAPTER_DB_PATH": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_ADAPTER_MAX_LIST_PAGES": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_BASE_URL": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_BENCH_ID": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_BREAKER_AUTO_PAUSE": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_BREAKER_FALSE_THRESHOLD": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_BREAKER_LEASE_THRESHOLD": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_GOLDBACH_ACCOUNT": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_GOLDBACH_DESK": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_GOLDBACH_DESKS": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_GOLDBACH_TASK_GATEWAY": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_MANIFEST_VERSION": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_PROJECT_ID": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_REFLUX_THRESHOLD_SECS": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_REPORT_SECRET": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_REPORT_SIGNER_UID": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_RUST_GOLDBACH_CLI": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_RUST_GOLDBACH_IMPORT_MAX": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_RUST_GOLDBACH_PRIORITY_INTERVAL_SECS": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_RUST_GOLDBACH_STATE_DIR": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_SETTLEMENT_SINK_URL": [
-      "src/config.rs"
+      "src/config/environment.rs"
+    ],
+    "PROOFMESH_SETTLEMENT_TOKEN": [
+      "src/config/environment.rs"
     ],
     "PROOFMESH_TOKEN": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_WORK_KIND": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_WRITER_EPOCH": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ],
     "PROOFMESH_WRITER_ID": [
-      "src/config.rs"
+      "src/config/environment.rs"
     ]
   },
   "http_outbound": [
@@ -150,7 +155,7 @@
       "methods": [
         "POST"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/settlement.rs",
       "path": "${PROOFMESH_SETTLEMENT_SINK_URL}",
       "templated": true
     },
@@ -168,7 +173,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/site.rs",
       "path": "/api/task",
       "templated": false
     },
@@ -177,7 +182,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}",
       "templated": true
     },
@@ -186,7 +191,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/deliveries",
       "templated": true
     },
@@ -195,7 +200,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/deliveries/{delivery_id}",
       "templated": true
     },
@@ -204,7 +209,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/roster",
       "templated": true
     },
@@ -214,7 +219,7 @@
         "GET",
         "POST"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/work",
       "templated": true
     },
@@ -223,7 +228,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/work/{work_id}",
       "templated": true
     },
@@ -232,7 +237,7 @@
       "methods": [
         "POST"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard",
       "templated": true
     },
@@ -241,7 +246,7 @@
       "methods": [
         "POST"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/host.rs",
       "path": "/api/v4/projects/{project_id}/work/{work_id}/dispatch-guard/release",
       "templated": true
     },
@@ -250,7 +255,7 @@
       "methods": [
         "GET"
       ],
-      "module": "src/http_client.rs",
+      "module": "src/http_client/site.rs",
       "path": "/problems/{slug}/api/task",
       "templated": true
     }
@@ -278,11 +283,11 @@
   "subprocesses": [
     {
       "binary": "${PROOFMESH_RUST_GOLDBACH_CLI}",
-      "module": "src/http_client.rs"
+      "module": "src/http_client/cli/process.rs"
     },
     {
       "binary": "git",
-      "module": "src/http_client.rs"
+      "module": "src/http_client/cli/checkout.rs"
     }
   ]
 }
