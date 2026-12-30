@@ -98,17 +98,22 @@ pub fn next_settle_key(tx: &Transaction<'_>, base_key: &str) -> Result<String, S
     Ok(format!("{base_key}:g{generation}"))
 }
 
+/// Resolve the award chain from the full local key. A member ID can
+/// itself end in `:g2`, so a numeric suffix alone does not imply a correction.
+pub(crate) fn split_correction_key<'a>(key: &'a str, member_id: &str) -> Option<(&'a str, u32)> {
+    let (base, suffix) = key.rsplit_once(":g")?;
+    if !base.strip_suffix(member_id)?.ends_with(":settle:") {
+        return None;
+    }
+    let generation = suffix.parse::<u32>().ok()?;
+    (generation >= 2 && suffix.bytes().all(|b| b.is_ascii_digit())).then_some((base, generation))
+}
+
 fn is_exact_batch_settle_key(key_prefix: &str, member_id: &str, idempotency_key: &str) -> bool {
     let base_key = format!("{key_prefix}{member_id}");
-    let generation_prefix = format!("{base_key}:g");
     idempotency_key == base_key
-        || idempotency_key
-            .strip_prefix(&generation_prefix)
-            .is_some_and(|generation| {
-                !generation.is_empty()
-                    && generation.bytes().all(|b| b.is_ascii_digit())
-                    && generation.parse::<u32>().is_ok_and(|g| g >= 2)
-            })
+        || split_correction_key(idempotency_key, member_id)
+            .is_some_and(|(base, _)| base == base_key)
 }
 
 fn reverse_report_batch(
