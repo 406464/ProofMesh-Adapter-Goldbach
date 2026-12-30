@@ -115,6 +115,9 @@ async fn roster_approval_recovers_missing_shares_once_and_keeps_reversal_attribu
         .env("PROOFMESH_GOLDBACH_DESK", "D1")
         .env("PROOFMESH_WRITER_ID", &cfg.writer_id)
         .args(["approve-roster", "D1:R-gap", "alice:101", "bob:102"]);
+    // Winsock needs the Windows system directory even for the loopback mock.
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
     let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
         .await
         .unwrap();
