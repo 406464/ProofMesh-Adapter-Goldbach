@@ -154,12 +154,12 @@ async fn roster_approval_recovers_missing_shares_once_and_keeps_reversal_attribu
     drop(rt);
     let mut rt = AdapterRuntime::open(cfg).unwrap();
     site.lock().unwrap().verdict_status = "posted".into();
-    assert_eq!(rt.settle_tick(&[], 9.0).await.unwrap()["applied"], 1);
+    assert_eq!(rt.settle_tick(&[], 60.0).await.unwrap()["applied"], 1);
     assert!(read(&rt).confirmed);
-    rt.settle_tick(&batch, 10.0).await.unwrap();
+    rt.settle_tick(&batch, 61.0).await.unwrap();
     assert_eq!(rt.store.list_ledger_events().unwrap().len(), 2);
     site.lock().unwrap().verdict_status = "reversed".into();
-    assert_eq!(rt.settle_tick(&batch, 11.0).await.unwrap()["reversed"], 1);
+    assert_eq!(rt.settle_tick(&batch, 62.0).await.unwrap()["reversed"], 1);
     let events = rt.store.list_ledger_events().unwrap();
     assert_eq!(events.len(), 4);
     assert_eq!(host.lock().unwrap().settlement_events.len(), 4);
