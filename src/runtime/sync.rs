@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 // Reserved cache metadata, always derived locally. An explicit null marks
 // a catalogue-only exclusion (e.g. a task missing from the active list).
 const DETAIL_BLOCK: &str = "_sync_detail_block";
+// Set by a completed Host listing. Older rows keep their checks until refreshed.
+const HOST_WORK: &str = "_sync_host_work";
 
 impl CachedGap {
     fn detail_block(&self) -> Option<ExternalState> {
