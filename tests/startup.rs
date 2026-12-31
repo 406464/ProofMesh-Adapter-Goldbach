@@ -53,7 +53,45 @@ fn catalogue_mirror_requires_explicit_opt_in_even_with_a_legacy_budget() {
         let result = status.output().unwrap();
         assert!(result.status.success());
         let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["host_delivery_mode"], "v4_delivery");
+        assert_eq!(report["pending_dispatch_guards"], 0);
         assert_eq!(report["v4_static_mirror"], expected);
         assert_eq!(report["db_initialized"], false);
+    }
+}
+
+#[test]
+fn retired_gateway_stops_online_commands_before_opening_the_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "PROOFMESH_GOLDBACH_TASK_GATEWAY";
+    for command in [
+        "sync",
+        "ingest",
+        "dispatch",
+        "reconcile",
+        "settle",
+        "approve-roster",
+        "congestion",
+        "breaker",
+        "once",
+        "daemon",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pm-goldbach-adapter"))
+            .arg(command)
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PROOFMESH_BASE_URL", "http://127.0.0.1:1")
+            .env("PROOFMESH_GOLDBACH_V4_STATIC_MIRROR", "1")
+            .env(key, "legacy-setting")
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        assert!(
+            error.contains(key) && error.contains("use the v4 delivery mode"),
+            "{command}: {error}"
+        );
+        assert!(!error.contains("legacy-setting"));
+        assert!(dir.path().read_dir().unwrap().next().is_none(), "{command}");
     }
 }
