@@ -111,53 +111,49 @@ impl AdapterRuntime {
 
     async fn fetch_all_host_work_ids(&self) -> Result<BTreeSet<String>, RuntimeError> {
         let mut ids = BTreeSet::new();
+        let mut cursors = BTreeSet::new();
         let mut after: Option<String> = None;
         let max_pages = self.config.max_list_pages.max(1);
-        let mut truncated = true;
         for _ in 0..max_pages {
             let page = self
                 .host
                 .list_work(&self.config.project_id, after.as_deref(), 50)
                 .await?;
+            // Full sync treats absent work as withdrawn. Never publish a partial
+            // membership set if a successful HTTP response is malformed.
             let items = page
                 .get("items")
                 .or_else(|| page.get("work"))
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if items.is_empty() {
-                truncated = false;
-                break;
+                .ok_or_else(|| RuntimeError::Catalogue("list_work: missing work array".into()))?;
+            for item in items {
+                let id = item["work_id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| RuntimeError::Catalogue("list_work: invalid work_id".into()))?;
+                ids.insert(id.to_owned());
             }
-            let mut last_id = None;
-            for item in &items {
-                if let Some(id) = item["work_id"].as_str() {
-                    ids.insert(id.to_string());
-                    last_id = Some(id.to_string());
-                }
+            if page["next_after"].is_null() {
+                return Ok(ids);
             }
-            let has_next_cursor = page["next_after"].as_str().is_some_and(|c| !c.is_empty());
-            let next_after = page["next_after"]
+            let next = page["next_after"]
                 .as_str()
-                .filter(|c| !c.is_empty())
-                .map(str::to_string)
-                .or(last_id);
-            if !has_next_cursor || next_after == after {
-                truncated = false;
-                break;
+                .filter(|cursor| !cursor.trim().is_empty() && !items.is_empty())
+                .ok_or_else(|| RuntimeError::Catalogue("list_work: invalid next_after".into()))?;
+            if !cursors.insert(next.to_owned()) {
+                return Err(RuntimeError::Catalogue(
+                    "list_work: repeated next_after".into(),
+                ));
             }
-            after = next_after;
+            after = Some(next.to_owned());
         }
-        if truncated {
-            eprintln!(
-                "goldbach-adapter sync list_work pagination truncated after {max_pages} pages (project={})",
-                self.config.project_id
-            );
-            return Err(RuntimeError::PaginationTruncated {
-                endpoint: "list_work",
-                max_pages,
-            });
-        }
-        Ok(ids)
+        eprintln!(
+            "goldbach-adapter sync list_work pagination truncated after {max_pages} pages (project={})",
+            self.config.project_id
+        );
+        Err(RuntimeError::PaginationTruncated {
+            endpoint: "list_work",
+            max_pages,
+        })
     }
 }
