@@ -104,7 +104,10 @@
 - **`sync` 路径**：主站 HTTP 429 或 CLI stderr 429 提示会按 `Retry-After`（截断至 `[1, 3600]` 秒，默认 60s）写入 `sync_checkpoints` 并返回 `deferred`，到期后再试；单题详情读取的非 429 错误计入 `fetch_errors` 并继续扫描其余题目，而 Host `get_project`/`list_work`/`create_work` 或目录读取非 429 失败直接返回本轮错误。
 - **优先同步**每轮最多读取 32 条详情，按研究台轮流取题。检查点的 `priority_cursor` 保存各台上次尝试的题号和最近一次处理的研究台。全量刷新保留游标，重启后从下一条在列题号继续，到末尾后回到开头。旧检查点没有游标时从头开始。遇到 429 时保留此前的进度，限流的题目留待重试。其他读取失败的题目在轮转一周后重试。
 - **`reconcile` / `dispatch` 路径**：未知结果（网络超时、CLI 非零退出、输出解析异常、在 `Sending` 阶段崩溃）绝不自动重试，必须先经 `status --json` 对账；仅收到权威 `NotFound` 或明确 `ConfirmedAbsent` 时才允许按状态机退避重试。
-- `settle` 向研究台上报时，429 会设置 `rate_limited` 并结束本轮上报，不消耗尝试次数。其他通信错误累计到 `MAX_REPORT_ATTEMPTS = 10` 后标记为 `report_stuck`。向 Host 投递的失败另计入 `host_push_errors`。400、409、422 以及带有 `{"error":"settlement_member_not_in_project"}` 的 403 会保留该事件待核对，继续投递独立事件。冲销须等待原入账的 Host 回执写入 SQLite，更正入账（`:g2`、`:g3` 等）须等待上一代冲销的回执写入 SQLite，跨页和重启后仍按此顺序投递。401、其他 403、其余错误和不匹配的回执会暂停本轮投递。下轮使用原幂等键补推。
+- 研究台返回 `200 pending` 表示奖池尚未结算。`settle` 每轮对同一批次最多核对一次，沿用冻结的请求体，保留原有失败次数。SQLite 的 `distribution_polls` 表按研究台和回执记录等待次数与下次核对时间。间隔从 30 秒起逐次翻倍，加入 ±25% 抖动后最长 15 分钟。等待中的批次不阻塞新批次，重启后保留进度，确认 `posted`、`reversed` 或 `no_credit` 时，在同一事务内清除该批次的等待记录。若单批等待记录保存失败，按本轮 `errors` 计一次，冻结请求体和原有失败次数保持不变。继续处理其他批次和 Host 补推。
+- 旧版本已标为 `report_stuck` 的批次不会自动恢复。核对原因并确认奖池已有结果后，可执行 `pm-goldbach-adapter settle --recheck <desk>:<receipt_key>`。这允许提前核对指定批次。若复核仍返回 `pending`，已停报或已入账的状态保持不变。已停报批次不会重新进入自动轮询，待结果确定后需再次手动复核。
+- `settle` 收到 429 后置 `rate_limited` 并结束本轮上报，不消耗失败次数。`runtime_snapshots` 保存 `Retry-After` 到期时间（1–3600 秒，缺失或无效时 60 秒），重启后仍有效。到期前跳过名册刷新和批次队列读取，只向 Host 补推已入账事件。`--recheck` 不会排队，因限流未执行的显式复核需在到期后重新运行。回退旧版时可保留新增的表和快照，旧版会忽略等待时间，回退前应先等限流结束。
+- 其他通信错误累计到 `MAX_REPORT_ATTEMPTS = 10` 后标记为 `report_stuck`。向 Host 投递的失败另计入 `host_push_errors`。400、409、422 以及带有 `{"error":"settlement_member_not_in_project"}` 的 403 会保留该事件待核对，继续投递独立事件。冲销须等待原入账的 Host 回执写入 SQLite，更正入账（`:g2`、`:g3` 等）须等待上一代冲销的回执写入 SQLite，跨页和重启后仍按此顺序投递。401、其他 403、其余错误和不匹配的回执会暂停本轮投递。下轮使用原幂等键补推。
 - **`daemon` 路径**：单个子 tick 返回错误仅记 stderr 日志并在下一个周期继续调度，不在原地重试，也不导致进程退出。
 
 ### Host 项目名册与积分回流

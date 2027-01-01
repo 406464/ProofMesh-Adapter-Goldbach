@@ -74,7 +74,7 @@ impl AdapterRuntime {
 
         // A synchronous receipt may have been safely committed without all
         // settlement metadata. Re-query that exact receipt only; never submit it again.
-        let mut passes = self.store.pending_passes(&[])?;
+        let mut passes = self.store.pending_passes(&[], ts as f64 / 1000.)?;
         while let Some((pass, _)) = passes.next_pass()? {
             if pass.confirmed
                 || pass.reported
